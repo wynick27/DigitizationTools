@@ -85,6 +85,7 @@ class HeadwordProfile:
     language: str = "custom"
     extraction_scope: str = SCOPE_AUTO
     line_fallback: bool = True
+    structured_extraction: bool = False
 
     @classmethod
     def from_dict(cls, value, fallback_pattern="", fallback_group=0):
@@ -111,6 +112,7 @@ class HeadwordProfile:
             language=str(value.get("language", "custom")),
             extraction_scope=scope,
             line_fallback=bool(extraction.get("line_fallback", value.get("line_fallback", True))),
+            structured_extraction=bool(value.get("structured_extraction", False)),
         )
 
     @property

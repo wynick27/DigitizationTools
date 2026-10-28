@@ -236,9 +236,53 @@ def _sequence_tokens(left_items, right_items):
     return left_tokens, right_tokens
 
 
-def compare_headword_items(left_items, right_items, fuzzy_threshold=0.72):
+def _compare_unordered_headwords(left_items, right_items):
+    left_index, right_index = {}, {}
+    for index, item in enumerate(left_items):
+        for key in _item_match_keys(item):
+            left_index.setdefault(key, set()).add(index)
+    for index, item in enumerate(right_items):
+        for key in _item_match_keys(item):
+            right_index.setdefault(key, set()).add(index)
+    left_candidates = [set() for _ in left_items]
+    right_candidates = [set() for _ in right_items]
+    for key in left_index.keys() & right_index.keys():
+        for index in left_index[key]:
+            left_candidates[index].update(right_index[key])
+        for index in right_index[key]:
+            right_candidates[index].update(left_index[key])
+
+    rows, paired_right = [], set()
+    for index, left in enumerate(left_items):
+        candidates = left_candidates[index]
+        if len(candidates) == 1:
+            right_index_value = next(iter(candidates))
+            if right_candidates[right_index_value] == {index}:
+                right = right_items[right_index_value]
+                kind = KIND_EXACT if left.raw == right.raw else KIND_FILTERED
+                rows.append(_make_row(kind, left, right))
+                paired_right.add(right_index_value)
+                continue
+        rows.append(_make_row(
+            KIND_AMBIGUOUS if candidates else KIND_LEFT_ONLY, left, None, 0.0
+        ))
+    for index, right in enumerate(right_items):
+        if index not in paired_right:
+            rows.append(_make_row(
+                KIND_AMBIGUOUS if right_candidates[index] else KIND_RIGHT_ONLY,
+                None, right, 0.0,
+            ))
+    for index, row in enumerate(rows, start=1):
+        row["index"] = index
+    return rows
+
+
+def compare_headword_items(left_items, right_items, fuzzy_threshold=0.72,
+                          order_independent=False):
     left_items = [item for item in left_items if item.key]
     right_items = [item for item in right_items if item.key]
+    if order_independent:
+        return _compare_unordered_headwords(left_items, right_items)
     left_counts = Counter(item.key for item in left_items)
     right_counts = Counter(item.key for item in right_items if item.key)
     left_tokens, right_tokens = _sequence_tokens(left_items, right_items)
@@ -288,14 +332,17 @@ def compare_pages(pages_left, pages_right, profile_left, profile_right):
     return compare_headword_items(left.items, right.items), left, right
 
 
-def entry_body_segments(items, item, pages):
+def entry_body_segments(items, item, pages, item_index=None):
     """Return page-local body ranges without including the next headword."""
     if item.page is None or item.end is None:
         return []
-    try:
-        index = items.index(item)
-    except ValueError:
-        index = item.order
+    if item_index is not None:
+        index = item_index
+    else:
+        try:
+            index = items.index(item)
+        except ValueError:
+            index = item.order
     following = items[index + 1] if index + 1 < len(items) else None
     last_page = (
         following.page

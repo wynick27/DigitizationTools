@@ -35,7 +35,8 @@ from PyQt6.QtWidgets import (
 
 from tools.entry_sources import JsonEntrySource, MdxEntrySource, load_structured_source
 from tools.comparison_sources import KIND_PAGED_TEXT, detect_source_kind
-from tools.diff_widgets import DiffEditorPair
+from tools.diff_widgets import DiffEditorPair, to_py_pos, to_qt_pos
+from tools.diff_engine import DEFAULT_DIFF_ENGINE, map_position_through_opcodes
 from tools.headword_extraction import extract_ocr_items
 from tools.headword_rules import language_profile, resolve_ocr_profile, resolve_side_profile
 from tools.headword_scope import HeadwordScopeController, SCOPE_CURRENT_PAGE, SCOPE_GLOBAL
@@ -55,10 +56,11 @@ from tools.headword_matching import (
     compare_headword_items,
     extract_page_headwords,
     read_entry_body,
+    entry_body_segments,
     replace_entry_body,
 )
 from tools.headword_compare_tools import parse_page_ranges
-from tools.markup_support import apply_visible_text_edit, build_markup_projection
+from tools.markup_support import apply_visible_text_edit, build_markup_projection, projection_for_rendered_text
 
 
 KIND_ALL = "全部"
@@ -222,6 +224,9 @@ class HeadwordProfilePanel(QGroupBox):
         layout.addLayout(extract_row)
 
         ignore_row = QHBoxLayout()
+        self.structured_extraction = QCheckBox("对结构化词头额外应用提取正则")
+        self.structured_extraction.toggled.connect(self._changed)
+        layout.addWidget(self.structured_extraction)
         ignore_row.addWidget(QLabel("忽略行:"))
         self.ignore_edit = QLineEdit(); self.ignore_edit.setPlaceholderText("多个正则用换行分隔")
         ignore_row.addWidget(self.ignore_edit, 1)
@@ -275,6 +280,7 @@ class HeadwordProfilePanel(QGroupBox):
                 current.ignore_patterns, preset.filters,
                 current.json_headword_field, current.json_body_field, current.json_alias_field,
                 language, preset.extraction_scope, preset.line_fallback,
+                current.structured_extraction,
             ))
         self.changed.emit()
 
@@ -329,6 +335,7 @@ class HeadwordProfilePanel(QGroupBox):
             language=self.language_combo.currentData() or "custom",
             extraction_scope=self.scope_combo.currentData() or "auto",
             line_fallback=self.line_fallback.isChecked(),
+            structured_extraction=self.structured_extraction.isChecked(),
         )
 
     def set_profile(self, profile):
@@ -337,6 +344,7 @@ class HeadwordProfilePanel(QGroupBox):
             self.language_combo.setCurrentIndex(max(0, self.language_combo.findData(profile.language)))
             self.scope_combo.setCurrentIndex(max(0, self.scope_combo.findData(profile.extraction_scope)))
             self.line_fallback.setChecked(profile.line_fallback)
+            self.structured_extraction.setChecked(profile.structured_extraction)
             self.regex_edit.setText(profile.extract_pattern)
             self.group_spin.setValue(int(profile.group) if isinstance(profile.group, int) else 0)
             self.ignore_edit.setText("\n".join(profile.ignore_patterns))
@@ -420,7 +428,10 @@ class HeadwordViewWorker(QThread):
                     "right", right_result, right_source, left_result, left_source
                 )
                 reasons.extend(filter(None, (left_reason, right_reason)))
-            rows = compare_headword_items(left_items, right_items)
+            rows = compare_headword_items(
+                left_items, right_items,
+                order_independent=left_source is not None or right_source is not None,
+            )
             self.result_ready.emit(self.request_id, {
                 "rows": rows,
                 "left_result": left_result,
@@ -446,6 +457,7 @@ class HeadwordCompareView(QWidget):
         self.external_paths = {"left": "", "right": ""}
         self._loading_body = False
         self._active_row = None
+        self._body_projections = {}
         self._init_ui()
         self.load_project_profiles()
         self.scope_controller.set_page(getattr(mainwindow, "current_loaded_page", None))
@@ -646,6 +658,8 @@ class HeadwordCompareView(QWidget):
         self.body_pair = DiffEditorPair(self)
         self.left_body = self.body_pair.left
         self.right_body = self.body_pair.right
+        self.left_body.cursorPositionChanged.connect(lambda: self.locate_body_cursor("left"))
+        self.right_body.cursorPositionChanged.connect(lambda: self.locate_body_cursor("right"))
         self.body_pair.changed.connect(self._capture_active_drafts)
         self.body_display_stack.addWidget(self.body_pair)
 
@@ -654,6 +668,8 @@ class HeadwordCompareView(QWidget):
         self.left_body_preview.setReadOnly(True)
         self.right_body_preview = QTextEdit()
         self.right_body_preview.setReadOnly(True)
+        self.left_body_preview.cursorPositionChanged.connect(lambda: self.locate_body_cursor("left", True))
+        self.right_body_preview.cursorPositionChanged.connect(lambda: self.locate_body_cursor("right", True))
         previews.addWidget(self.left_body_preview)
         previews.addWidget(self.right_body_preview)
         self.body_display_stack.addWidget(previews)
@@ -701,6 +717,7 @@ class HeadwordCompareView(QWidget):
         projection = build_markup_projection(source, self._body_mode(side))
         preview = self.left_body_preview if side == "left" else self.right_body_preview
         preview.setHtml(projection.rendered_html)
+        self._body_projections[side] = projection_for_rendered_text(projection, preview.toPlainText())
         return projection
 
     def _update_body_diff_options(self, *_args):
@@ -872,6 +889,8 @@ class HeadwordCompareView(QWidget):
             self._retired_workers.remove(worker)
         worker.deleteLater()
     def on_finished(self):
+        if self.sender() is not self.worker:
+            return
         self.calculate_button.setEnabled(True)
         self.mainwindow.finish_background_progress("词头匹配完成")
         self.worker = None
@@ -1063,7 +1082,135 @@ class HeadwordCompareView(QWidget):
         preferred = "right" if index.column() in (3, 5) else "left"
         if row.get(f"{preferred}_page") is None:
             preferred = "left" if preferred == "right" else "right"
-        self.mainwindow.goto_headword(row, preferred)
+        item = row.get(f"{preferred}_item")
+        if item is None or item.page is None or item.start is None:
+            self.mainwindow.statusBar().showMessage("该词条没有分页文本定位信息", 4000)
+            return
+        self._locate_page_position(preferred, item.page, item.start)
+
+    def _locate_page_position(self, side, page, position):
+        main = self.mainwindow
+        main.goto_page(page)
+        _result, source, pages = self._side_state(side)
+        if source is not None or not main.ocr_text_full:
+            main.statusBar().showMessage("当前页没有可用于图片定位的 OCR 文本", 4000)
+            return
+        opcodes = DEFAULT_DIFF_ENGINE.compare_for_ocr(pages.get(page, ""), main.ocr_text_full)
+        target = map_position_through_opcodes(opcodes, position)
+        entries = main.find_ocr_bbox_entries_for_index(target)
+        if entries:
+            main.image_view.set_highlight_bboxes([
+                (x1, y1, x2 - x1, y2 - y1, level)
+                for level, (x1, y1, x2, y2) in entries
+            ], ensure_visible=True)
+
+    def locate_body_cursor(self, side, rendered=False):
+        if self._loading_body or getattr(self, "_locating_body", False) or not self._active_row:
+            return
+        editor = self.left_body if side == "left" else self.right_body
+        active = (self.left_body_preview if side == "left" else self.right_body_preview) if rendered else editor
+        if not active.hasFocus():
+            return
+        self._locating_body = True
+        try:
+            position = to_py_pos(active.toPlainText(), active.textCursor().position())
+            if rendered:
+                projection = self._body_projections.get(side)
+                if projection is None:
+                    return
+                position = projection.map_position(position)
+            other = "right" if side == "left" else "left"
+            other_editor = self.right_body if side == "left" else self.left_body
+            mapped = map_position_through_opcodes(
+                self.body_pair.diff_result.opcodes, position, side == "left"
+            )
+            other_editor.highlight_line_at_index(to_qt_pos(other_editor.toPlainText(), mapped))
+            self.mainwindow._ensure_editor_position_visible(
+                other_editor, to_qt_pos(other_editor.toPlainText(), mapped)
+            )
+            if rendered:
+                other_preview = self.right_body_preview if other == "right" else self.left_body_preview
+                other_projection = self._body_projections.get(other)
+                if other_projection is not None:
+                    qt_position = to_qt_pos(
+                        other_preview.toPlainText(), other_projection.map_source_position(mapped)
+                    )
+                    selection = QTextEdit.ExtraSelection()
+                    selection.cursor = other_preview.textCursor()
+                    selection.cursor.setPosition(qt_position)
+                    selection.cursor.movePosition(selection.cursor.MoveOperation.NextCharacter, selection.cursor.MoveMode.KeepAnchor)
+                    selection.format.setBackground(QColor("#fff3a3"))
+                    other_preview.setExtraSelections([selection])
+                    self.mainwindow._ensure_editor_position_visible(other_preview, qt_position)
+            if self.bundle.get(f"{side}_source") is not None:
+                side, position = other, mapped
+                editor = other_editor
+            item = self._active_row.get(f"{side}_item")
+            result, source, pages = self._side_state(side)
+            if item is None or source is not None or item.page is None:
+                return
+            original = read_entry_body(result.items, item, pages)
+            if editor.toPlainText() != original:
+                position = map_position_through_opcodes(
+                    DEFAULT_DIFF_ENGINE.compare(editor.toPlainText(), original).opcodes, position
+                )
+            for page, start, end in entry_body_segments(result.items, item, pages):
+                if position <= end - start:
+                    self._locate_page_position(side, page, start + max(0, position))
+                    break
+                position -= end - start + 1
+        finally:
+            self._locating_body = False
+
+    def locate_ocr_position(self, ocr_position):
+        main = self.mainwindow
+        page = main.current_loaded_page
+        for side in ("left", "right"):
+            result, source, pages = self._side_state(side)
+            if result is None or source is not None or page not in pages:
+                continue
+            position = map_position_through_opcodes(
+                DEFAULT_DIFF_ENGINE.compare_for_ocr(pages[page], main.ocr_text_full),
+                ocr_position, False,
+            )
+            for index in range(self.table_model.rowCount()):
+                row = self.table_model.row_at(index)
+                item = row.get(f"{side}_item")
+                if item is None or item.page is None:
+                    continue
+                offset = 0
+                for segment_page, start, end in entry_body_segments(result.items, item, pages):
+                    begins = item.metadata.get("entry_start", item.start) if segment_page == item.page else start
+                    if segment_page == page and begins <= position < end:
+                        self.table.selectRow(index)
+                        self.table.scrollTo(self.table_model.index(index, 0))
+                        editor = self.left_body if side == "left" else self.right_body
+                        original = read_entry_body(result.items, item, pages)
+                        body_position = offset + max(0, position - start)
+                        if original != editor.toPlainText():
+                            body_position = map_position_through_opcodes(
+                                DEFAULT_DIFF_ENGINE.compare(original, editor.toPlainText()).opcodes,
+                                body_position,
+                            )
+                        cursor = editor.textCursor()
+                        cursor.setPosition(to_qt_pos(editor.toPlainText(), body_position))
+                        editor.setTextCursor(cursor)
+                        editor.ensureCursorVisible()
+                        editor.highlight_line_at_index(cursor.position())
+                        if self.render_body_check.isChecked():
+                            preview = self.left_body_preview if side == "left" else self.right_body_preview
+                            projection = self._body_projections.get(side)
+                            if projection is not None:
+                                preview_cursor = preview.textCursor()
+                                preview_cursor.setPosition(to_qt_pos(
+                                    preview.toPlainText(), projection.map_source_position(body_position)
+                                ))
+                                preview.setTextCursor(preview_cursor)
+                                preview.ensureCursorVisible()
+                        return True
+                    offset += end - start + 1
+        main.statusBar().showMessage("该图片位置没有对应的可见词条，请检查词头规则或列表筛选", 4000)
+        return False
 
     def save_current_side(self):
         from PyQt6.QtWidgets import QApplication

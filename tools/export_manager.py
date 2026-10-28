@@ -5,10 +5,12 @@ import base64
 import shutil
 from PyQt6.QtWidgets import (
     QMessageBox, QFileDialog, QProgressDialog, QDialog, QVBoxLayout, QFormLayout,
-    QComboBox, QDialogButtonBox, QLabel, QApplication, QRadioButton, QLineEdit, QHBoxLayout, QWidget,
+    QComboBox, QDialogButtonBox, QLabel, QApplication, QRadioButton, QLineEdit,
+    QHBoxLayout, QWidget, QListWidget, QListWidgetItem,
 )
 import requests
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QImage
 from ocr.ocr_engines import (
     sort_ocr_results_by_priority,
     canonical_engine_id,
@@ -16,9 +18,16 @@ from ocr.ocr_engines import (
     PADDLE_ENGINE_ID,
     engine_id_from_suffix,
     result_label_from_suffix,
-    canonical_ocr_category, excluded_categories, normalize_ocr_result,
+    OCR_CATEGORY_OPTIONS, canonical_ocr_category, normalize_ocr_result,
 )
 from lang.i18n import text_from_config
+from ocr.ocr_utils import get_page_image_path
+from tools.table_conversion import (
+    TABLE_MODE_EXTENDED,
+    TABLE_MODE_PRESERVE,
+    TABLE_MODE_SIMPLE,
+    convert_html_tables,
+)
 
 
 def export_text(parent, key):
@@ -54,14 +63,22 @@ def parse_export_pages(spec, start_page, end_page):
 
 
 class OcrTextExportDialog(QDialog):
-    def __init__(self, parent, sources, start_page, end_page):
+    def __init__(
+        self,
+        parent,
+        sources,
+        start_page,
+        end_page,
+        markdown_export=False,
+        image_export=False,
+    ):
         super().__init__(parent)
         self.parent_window = parent
         self.start_page = int(start_page)
         self.end_page = int(end_page)
         self._selected_pages = list(range(self.start_page, self.end_page + 1))
         self.setWindowTitle(export_text(parent, "dlg_export_ocr_text"))
-        self.resize(460, 240)
+        self.resize(500, 450)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -93,6 +110,53 @@ class OcrTextExportDialog(QDialog):
         scope_layout.addWidget(self.all_pages_radio)
         scope_layout.addLayout(custom_row)
         form.addRow(export_text(parent, "export_page_scope"), scope_widget)
+
+        self.filter_categories = QListWidget()
+        self.filter_categories.setMaximumHeight(180)
+        for category_id, category_label in OCR_CATEGORY_OPTIONS:
+            item = QListWidgetItem(category_label)
+            item.setData(Qt.ItemDataRole.UserRole, category_id)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.filter_categories.addItem(item)
+        form.addRow(
+            export_text(parent, "export_filter_categories"),
+            self.filter_categories,
+        )
+
+        self.table_conversion_combo = QComboBox()
+        self.table_conversion_combo.addItem(
+            export_text(parent, "export_table_preserve"), TABLE_MODE_PRESERVE
+        )
+        self.table_conversion_combo.addItem(
+            export_text(parent, "export_table_simple"), TABLE_MODE_SIMPLE
+        )
+        self.table_conversion_combo.addItem(
+            export_text(parent, "export_table_extended"), TABLE_MODE_EXTENDED
+        )
+        self.table_conversion_combo.setVisible(markdown_export)
+        self.table_conversion_label = QLabel(
+            export_text(parent, "export_table_conversion")
+        )
+        self.table_conversion_label.setVisible(markdown_export)
+        form.addRow(self.table_conversion_label, self.table_conversion_combo)
+
+        image_source_widget = QWidget()
+        image_source_layout = QHBoxLayout(image_source_widget)
+        image_source_layout.setContentsMargins(0, 0, 0, 0)
+        self.image_source_network = QRadioButton(
+            export_text(parent, "export_image_network")
+        )
+        self.image_source_crop = QRadioButton(
+            export_text(parent, "export_image_crop")
+        )
+        self.image_source_network.setChecked(True)
+        image_source_layout.addWidget(self.image_source_network)
+        image_source_layout.addWidget(self.image_source_crop)
+        self.image_source_label = QLabel(export_text(parent, "export_image_source"))
+        self.image_source_label.setVisible(image_export)
+        image_source_widget.setVisible(image_export)
+        form.addRow(self.image_source_label, image_source_widget)
 
         layout.addLayout(form)
         self.hint = QLabel("")
@@ -149,6 +213,21 @@ class OcrTextExportDialog(QDialog):
     def selected_pages(self):
         return list(self._selected_pages)
 
+    def selected_excluded_categories(self):
+        return {
+            self.filter_categories.item(index).data(Qt.ItemDataRole.UserRole)
+            for index in range(self.filter_categories.count())
+            if self.filter_categories.item(index).checkState() == Qt.CheckState.Checked
+        }
+
+    def selected_table_conversion_mode(self):
+        if not self.table_conversion_combo.isVisible():
+            return TABLE_MODE_PRESERVE
+        return self.table_conversion_combo.currentData() or TABLE_MODE_PRESERVE
+
+    def selected_image_source_mode(self):
+        return "crop" if self.image_source_crop.isChecked() else "network"
+
 class MarkdownImageDownloader(QThread):
     progress_val = pyqtSignal(int)
     progress_text = pyqtSignal(str)
@@ -170,7 +249,9 @@ class MarkdownImageDownloader(QThread):
 
             filename = os.path.basename(save_path)
             os.makedirs(os.path.dirname(save_path), exist_ok=True)
-            if os.path.exists(save_path):
+            if os.path.exists(save_path) and not (
+                isinstance(url, dict) and url.get("type") == "crop"
+            ):
                 self.progress_text.emit(f"Skipping (Exists) [{i+1}/{total}]: {filename}")
                 count += 1
                 self.progress_val.emit(i + 1)
@@ -178,6 +259,13 @@ class MarkdownImageDownloader(QThread):
 
             self.progress_text.emit(f"Downloading [{i+1}/{total}]: {filename}")
             try:
+                if isinstance(url, dict) and url.get("type") == "crop":
+                    self._crop_image(url, save_path)
+                    count += 1
+                    self.progress_val.emit(i + 1)
+                    continue
+                if isinstance(url, dict):
+                    raise ValueError(url.get("message") or "Image crop information is unavailable")
                 if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
                     _, payload = url.split(",", 1)
                     content = base64.b64decode(payload)
@@ -206,6 +294,37 @@ class MarkdownImageDownloader(QThread):
             self.progress_val.emit(i + 1)
 
         self.finished.emit(success, count)
+
+    @staticmethod
+    def _crop_image(spec, save_path):
+        image = QImage(str(spec.get("image_path") or ""))
+        if image.isNull() and spec.get("pdf_path"):
+            import fitz
+
+            with fitz.open(str(spec["pdf_path"])) as document:
+                page = document.load_page(int(spec.get("pdf_page", 0)))
+                pixmap = page.get_pixmap(matrix=fitz.Matrix(3.0, 3.0), alpha=False)
+                image = QImage.fromData(pixmap.tobytes("png"))
+        if image.isNull():
+            raise ValueError("找不到用于裁切的项目原图")
+
+        bbox = list(spec.get("bbox") or ())
+        if len(bbox) != 4:
+            raise ValueError("OCR 图片没有可靠的 bbox")
+        reference_size = list(spec.get("reference_size") or ())
+        reference_width = float(reference_size[0]) if len(reference_size) == 2 else image.width()
+        reference_height = float(reference_size[1]) if len(reference_size) == 2 else image.height()
+        if reference_width <= 0 or reference_height <= 0:
+            raise ValueError("OCR 图片坐标尺寸无效")
+        x1 = max(0, min(image.width(), round(float(bbox[0]) * image.width() / reference_width)))
+        y1 = max(0, min(image.height(), round(float(bbox[1]) * image.height() / reference_height)))
+        x2 = max(0, min(image.width(), round(float(bbox[2]) * image.width() / reference_width)))
+        y2 = max(0, min(image.height(), round(float(bbox[3]) * image.height() / reference_height)))
+        if x2 <= x1 or y2 <= y1:
+            raise ValueError("OCR 图片 bbox 超出原图范围")
+        cropped = image.copy(x1, y1, x2 - x1, y2 - y1)
+        if cropped.isNull() or not cropped.save(save_path):
+            raise ValueError("保存裁切图片失败")
     def stop(self):
         self.is_running = False
 
@@ -386,7 +505,30 @@ class ExportManager:
         order = {canonical_engine_id(str(engine_id)): idx for idx, engine_id in enumerate(priority)}
         return pages, sorted(sources.items(), key=lambda item: (order.get(item[0], len(order)), item[1]))
 
-    def _make_ocr_text_for_pages(self, page_results, engine_id=None, progress=None, progress_offset=0, finish_progress=True):
+    def _load_ocr_result_for_export(self, result_info, filtered_categories):
+        try:
+            with open(result_info["path"], "r", encoding="utf-8") as source:
+                raw = json.load(source)
+        except Exception as exc:
+            print(f"OCR export parse error: {result_info.get('path')}: {exc}")
+            return []
+        config = dict(self.mw.global_config)
+        config["ocr_excluded_categories"] = sorted(filtered_categories or ())
+        return normalize_ocr_result(
+            raw,
+            result_info.get("engine_id", PADDLE_ENGINE_ID),
+            config,
+        )
+
+    def _make_ocr_text_for_pages(
+        self,
+        page_results,
+        engine_id=None,
+        filtered_categories=None,
+        progress=None,
+        progress_offset=0,
+        finish_progress=True,
+    ):
         chunks = []
         used = {}
         for idx, (p, results) in enumerate(page_results.items(), start=1):
@@ -408,7 +550,7 @@ class ExportManager:
             if not selected:
                 continue
 
-            data = self.mw.load_ocr_json(p, selected)
+            data = self._load_ocr_result_for_export(selected, filtered_categories)
             if not data:
                 continue
             text = self._extract_text_from_ocr_data(data)
@@ -510,7 +652,13 @@ class ExportManager:
         if engine_id == "chrome_lens":
             return "", {}
 
-        images = self._collect_returned_images(raw)
+        # Paddle's response also contains the input page and layout-debug images.
+        # Only markdown.images belongs to the exported document.
+        images = (
+            {}
+            if engine_id == PADDLE_ENGINE_ID
+            else self._collect_returned_images(raw)
+        )
 
         if engine_id == "textin":
             data = raw.get("data", raw) if isinstance(raw, dict) else {}
@@ -558,7 +706,79 @@ class ExportManager:
         ext = os.path.splitext(name)[1].lstrip(".")
         return ext or "png"
 
-    def _replace_markdown_image_refs(self, md_text, page_num, images_dict, md_dir, image_tasks):
+    def _image_crop_specs(self, raw, engine_id):
+        engine_id = canonical_engine_id(engine_id)
+        if (
+            isinstance(raw, dict)
+            and "raw" in raw
+            and ("__engine" in raw or "__model" in raw)
+        ):
+            engine_id = canonical_engine_id(raw.get("__engine") or engine_id)
+            raw = raw.get("raw")
+        specs = {}
+        if not isinstance(raw, dict):
+            return specs
+
+        if engine_id == PADDLE_ENGINE_ID:
+            results = raw.get("layoutParsingResults") or []
+            result = results[0] if results and isinstance(results[0], dict) else raw
+            pruned = result.get("prunedResult") or {}
+            reference_size = [pruned.get("width"), pruned.get("height")]
+            markdown = result.get("markdown") or {}
+            images = markdown.get("images", {}) if isinstance(markdown, dict) else {}
+            for image_ref, image_source in images.items():
+                match = re.search(
+                    r"image_box_(-?\d+)_(-?\d+)_(-?\d+)_(-?\d+)",
+                    str(image_ref),
+                    flags=re.IGNORECASE,
+                )
+                if not match:
+                    continue
+                spec = {
+                    "bbox": [int(value) for value in match.groups()],
+                    "reference_size": reference_size,
+                }
+                specs[str(image_ref)] = spec
+                specs[str(image_source)] = spec
+            return specs
+
+        if engine_id == "mineru":
+            images = raw.get("images", {}) or {}
+            content_list = raw.get("content_list") or raw.get("data", {}).get("content_list") or []
+            for item in content_list:
+                if not isinstance(item, dict) or not item.get("bbox"):
+                    continue
+                image_ref = item.get("img_path") or item.get("image_path")
+                if not image_ref:
+                    continue
+                spec = {"bbox": list(item["bbox"]), "reference_size": [1000, 1000]}
+                specs[str(image_ref)] = spec
+                image_source = images.get(image_ref)
+                if image_source:
+                    specs[str(image_source)] = spec
+        return specs
+
+    def _crop_page_source(self, page_num):
+        real_page = int(page_num) + int(self.mw.project_config.get("page_offset", 0) or 0)
+        image_path = get_page_image_path(
+            self.mw.project_config.get("image_dir", ""), real_page
+        )
+        return {
+            "image_path": image_path or "",
+            "pdf_path": self.mw.project_config.get("pdf_path", ""),
+            "pdf_page": max(0, real_page - 1),
+        }
+
+    def _replace_markdown_image_refs(
+        self,
+        md_text,
+        page_num,
+        images_dict,
+        md_dir,
+        image_tasks,
+        image_source_mode="network",
+        crop_specs=None,
+    ):
         candidates = []
         for img_key, value in (images_dict or {}).items():
             img_url = value
@@ -569,6 +789,15 @@ class ExportManager:
                     img_url = f"data:{mime};base64,{value['base64']}"
             if isinstance(img_url, str) and (img_url.startswith(("http://", "https://", "data:")) or os.path.isfile(img_url)):
                 candidates.append((str(img_key), img_url))
+
+        if image_source_mode == "crop":
+            known_keys = {str(key) for key, _source in candidates}
+            for crop_key in (crop_specs or {}):
+                crop_key = str(crop_key)
+                if crop_key in known_keys or crop_key not in md_text:
+                    continue
+                candidates.append((crop_key, crop_key))
+                known_keys.add(crop_key)
 
         candidates.sort(
             key=lambda item: 0
@@ -596,7 +825,7 @@ class ExportManager:
                 candidates.append((url, url))
                 known_urls.add(url)
 
-        scheduled = {(url, path) for url, path in image_tasks}
+        scheduled_paths = {path for _source, path in image_tasks}
         appended_refs = []
         for img_key, img_url in candidates:
             key_name = os.path.basename(str(img_key).split("?", 1)[0]) or f"image_{len(image_tasks) + 1}"
@@ -609,10 +838,25 @@ class ExportManager:
                 md_text = md_text.replace(f'src="{old}"', f'src="{local_rel_path}"')
                 md_text = md_text.replace(f"src='{old}'", f"src='{local_rel_path}'")
                 md_text = md_text.replace(f"]({old})", f"]({local_rel_path})")
-            task = (img_url, os.path.join(md_dir, "imgs", img_filename))
-            if task not in scheduled:
+            task_source = img_url
+            if image_source_mode == "crop":
+                crop_spec = (crop_specs or {}).get(str(img_key)) or (crop_specs or {}).get(str(img_url))
+                if crop_spec:
+                    task_source = {
+                        "type": "crop",
+                        **self._crop_page_source(page_num),
+                        **crop_spec,
+                    }
+                else:
+                    task_source = {
+                        "type": "error",
+                        "message": f"图片 {img_key} 没有可用的 OCR bbox",
+                    }
+            task_path = os.path.join(md_dir, "imgs", img_filename)
+            task = (task_source, task_path)
+            if task_path not in scheduled_paths:
                 image_tasks.append(task)
-                scheduled.add(task)
+                scheduled_paths.add(task_path)
             if not referenced:
                 appended_refs.append(f"![]({local_rel_path})")
         if appended_refs:
@@ -638,8 +882,15 @@ class ExportManager:
                 cursor += 1
         return chr(10).join(line for index, line in enumerate(lines) if index not in remove)
 
-    def _filter_markdown_categories(self, md_text, raw, engine_id, images):
-        excluded = excluded_categories(self.mw.global_config)
+    def _filter_markdown_categories(
+        self,
+        md_text,
+        raw,
+        engine_id,
+        images,
+        filtered_categories=None,
+    ):
+        excluded = set(filtered_categories or ())
         if not excluded:
             return md_text, images
 
@@ -730,7 +981,18 @@ class ExportManager:
 
         md_text = re.sub(r"\n{3,}", "\n\n", md_text).strip()
         return md_text, images
-    def _markdown_from_ocr_result(self, page_num, result_info, with_images, md_dir, image_tasks):
+    def _markdown_from_ocr_result(
+        self,
+        page_num,
+        result_info,
+        with_images,
+        md_dir,
+        image_tasks,
+        filtered_categories=None,
+        table_conversion_mode=TABLE_MODE_PRESERVE,
+        image_source_mode="network",
+        native_only=False,
+    ):
         try:
             with open(result_info["path"], 'r', encoding='utf-8') as f:
                 raw = json.load(f)
@@ -740,23 +1002,55 @@ class ExportManager:
 
         engine_id = result_info.get("engine_id", "paddleocr")
         md_text, images_dict = self._extract_markdown_payload_by_engine(raw, engine_id)
+        has_native_payload = bool(md_text.strip() or (with_images and images_dict))
+        if native_only and not has_native_payload:
+            return ""
         md_text, images_dict = self._filter_markdown_categories(
             md_text,
             raw,
             engine_id,
             images_dict,
+            filtered_categories=filtered_categories,
         )
-        if not md_text:
-            data = self.mw.load_ocr_json(page_num, result_info)
+        if not md_text and not native_only:
+            data = self._load_ocr_result_for_export(
+                result_info,
+                filtered_categories,
+            )
             md_text = self._extract_text_from_ocr_data(data) if data else ""
-        if not md_text.strip():
+        if not md_text.strip() and not (with_images and images_dict):
             return ""
 
+        md_text, _converted_tables = convert_html_tables(
+            md_text,
+            table_conversion_mode,
+        )
+
         if with_images:
-            md_text = self._replace_markdown_image_refs(md_text, page_num, images_dict, md_dir, image_tasks)
+            md_text = self._replace_markdown_image_refs(
+                md_text,
+                page_num,
+                images_dict,
+                md_dir,
+                image_tasks,
+                image_source_mode=image_source_mode,
+                crop_specs=self._image_crop_specs(raw, engine_id),
+            )
         return md_text
 
-    def _make_markdown_for_pages(self, page_results, engine_id=None, with_images=False, md_dir="", progress=None, progress_offset=0, finish_progress=True):
+    def _make_markdown_for_pages(
+        self,
+        page_results,
+        engine_id=None,
+        with_images=False,
+        md_dir="",
+        filtered_categories=None,
+        table_conversion_mode=TABLE_MODE_PRESERVE,
+        image_source_mode="network",
+        progress=None,
+        progress_offset=0,
+        finish_progress=True,
+    ):
         md_texts = []
         image_tasks = []
         used = {}
@@ -774,11 +1068,43 @@ class ExportManager:
                     if canonical_engine_id(info.get("engine_id", "")) == wanted:
                         selected = info
                         break
-            elif results:
-                selected = results[0]
-            if not selected:
+                candidates = [selected] if selected else []
+            else:
+                candidates = list(results)
+            if not candidates:
                 continue
-            md_text = self._markdown_from_ocr_result(p, selected, with_images, md_dir, image_tasks)
+
+            md_text = ""
+            fallback = None
+            selected = None
+            passes = (False,) if engine_id else (True, False)
+            for native_only in passes:
+                for candidate in candidates:
+                    task_count = len(image_tasks)
+                    candidate_text = self._markdown_from_ocr_result(
+                        p,
+                        candidate,
+                        with_images,
+                        md_dir,
+                        image_tasks,
+                        filtered_categories=filtered_categories,
+                        table_conversion_mode=table_conversion_mode,
+                        image_source_mode=image_source_mode,
+                        native_only=native_only,
+                    )
+                    if not candidate_text:
+                        continue
+                    if fallback is None:
+                        fallback = (candidate, candidate_text)
+                    if not with_images or len(image_tasks) > task_count:
+                        selected = candidate
+                        md_text = candidate_text
+                        break
+                if selected is not None or fallback is not None:
+                    break
+
+            if selected is None and fallback is not None:
+                selected, md_text = fallback
             if not md_text:
                 continue
             label = selected.get("label") or selected.get("engine_id") or "OCR"
@@ -879,6 +1205,7 @@ class ExportManager:
             return
 
         selected_pages = set(dlg.selected_pages())
+        filtered_categories = dlg.selected_excluded_categories()
         page_results = {
             page: results
             for page, results in page_results.items()
@@ -906,6 +1233,7 @@ class ExportManager:
                     text, used, canceled = self._make_ocr_text_for_pages(
                         page_results,
                         engine_id,
+                        filtered_categories=filtered_categories,
                         progress=progress,
                         progress_offset=offset,
                         finish_progress=False,
@@ -931,7 +1259,12 @@ class ExportManager:
         engine_id = dlg.selected_engine() if mode == "engine" else None
         progress = self._make_progress("Export OCR Text", "Reading OCR text...", len(page_results))
         try:
-            full_text, used, canceled = self._make_ocr_text_for_pages(page_results, engine_id, progress=progress)
+            full_text, used, canceled = self._make_ocr_text_for_pages(
+                page_results,
+                engine_id,
+                filtered_categories=filtered_categories,
+                progress=progress,
+            )
         finally:
             progress.close()
         if canceled:
@@ -969,12 +1302,22 @@ class ExportManager:
             QMessageBox.warning(self.mw, "Warning", "No OCR results found.")
             return
 
-        dlg = OcrTextExportDialog(self.mw, sources, start_p, end_p)
+        dlg = OcrTextExportDialog(
+            self.mw,
+            sources,
+            start_p,
+            end_p,
+            markdown_export=True,
+            image_export=with_images,
+        )
         dlg.setWindowTitle(export_text(self.mw, "dlg_export_ocr_markdown"))
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
         selected_pages = set(dlg.selected_pages())
+        filtered_categories = dlg.selected_excluded_categories()
+        table_conversion_mode = dlg.selected_table_conversion_mode()
+        image_source_mode = dlg.selected_image_source_mode()
         page_results = {
             page: results
             for page, results in page_results.items()
@@ -1005,6 +1348,9 @@ class ExportManager:
                         engine_id,
                         with_images,
                         export_dir,
+                        filtered_categories=filtered_categories,
+                        table_conversion_mode=table_conversion_mode,
+                        image_source_mode=image_source_mode,
                         progress=progress,
                         progress_offset=offset,
                         finish_progress=False,
@@ -1031,6 +1377,12 @@ class ExportManager:
                 return
             if with_images and all_image_tasks:
                 self._start_markdown_image_download(all_image_tasks, export_dir)
+            elif with_images:
+                QMessageBox.warning(
+                    self.mw,
+                    "No Images",
+                    "Markdown 已导出，但所选页码和 OCR 来源中没有可下载的图片资源。",
+                )
             else:
                 QMessageBox.information(self.mw, "Success", "Exported Markdown files:\n" + "\n".join(written))
             return
@@ -1054,6 +1406,9 @@ class ExportManager:
                 engine_id,
                 with_images,
                 md_dir,
+                filtered_categories=filtered_categories,
+                table_conversion_mode=table_conversion_mode,
+                image_source_mode=image_source_mode,
                 progress=progress,
             )
         finally:
@@ -1073,6 +1428,12 @@ class ExportManager:
 
         if with_images and image_tasks:
             self._start_markdown_image_download(image_tasks, out_md_path)
+        elif with_images:
+            QMessageBox.warning(
+                self.mw,
+                "No Images",
+                "Markdown 已导出，但所选页码和 OCR 来源中没有可下载的图片资源。",
+            )
         else:
             source_summary = ", ".join(f"{label}: {count}" for label, count in sorted(used.items()))
             QMessageBox.information(self.mw, "Success", f"Exported Markdown to {out_md_path}\nSources: {source_summary}")

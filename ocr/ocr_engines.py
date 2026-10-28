@@ -1,4 +1,6 @@
 import json
+import math
+import html
 import os
 import re
 import time
@@ -372,12 +374,21 @@ def normalize_paddle(raw, global_config):
         data = data["fullContent"]
     if "layoutParsingResults" in data:
         data = data.get("layoutParsingResults", [{}])[0]
+    markdown = data.get("markdown") or {}
+    markdown_images = markdown.get("images", {}) if isinstance(markdown, dict) else {}
     blocks = data.get("prunedResult", {}).get("parsing_res_list", [])
     for block in blocks:
         label = block.get("block_label") or "text"
         text = block.get("block_content") or block.get("text") or ""
+        bbox = block.get("block_bbox", [])
+        if not text and canonical_ocr_category(label, PADDLE_ENGINE_ID) == "image":
+            bbox_key = "_".join(str(int(round(value))) for value in bbox[:4])
+            for image_ref, image_source in markdown_images.items():
+                if bbox_key and f"image_box_{bbox_key}" in str(image_ref):
+                    text = f'<img src="{html.escape(str(image_source), quote=True)}">'
+                    break
         if text and should_keep_label(label, global_config):
-            out.append({"block_label": label, "text": text, "bbox": block.get("block_bbox", [])})
+            out.append({"block_label": label, "text": text, "bbox": bbox})
     return out
 
 
@@ -441,6 +452,15 @@ def normalize_mineru(raw, global_config):
     for item in content_list:
         label = item.get("type") or item.get("category") or "text"
         text = item.get("text") or item.get("content") or ""
+        if canonical_ocr_category(label, "mineru") == "table":
+            table_parts = []
+            for key in ("table_caption", "table_body", "table_footnote"):
+                value = item.get(key)
+                if isinstance(value, (list, tuple)):
+                    table_parts.extend(str(part) for part in value if str(part).strip())
+                elif value and str(value).strip():
+                    table_parts.append(str(value))
+            text = "\n".join(table_parts) or text
         if text and should_keep_label(label, global_config):
             out.append({
                 "block_label": label,
@@ -513,9 +533,16 @@ def geometry_to_bbox(geometry, page_size=None):
     if geometry.get("coordinate_type") == "NORMALIZED" or max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.5:
         if page_size:
             img_w, img_h = page_size
-            return [x1 * img_w, y1 * img_h, x2 * img_w, y2 * img_h]
-        return [x1, y1, x2, y2]
-    return [x1, y1, x2, y2]
+            cx, cy = cx * img_w, cy * img_h
+            width, height = width * img_w, height * img_h
+        else:
+            # Rotation must wait until the image aspect ratio is known.
+            return [x1, y1, x2, y2]
+    angle = math.radians(float(geometry.get("angle_deg") or 0))
+    cos_a, sin_a = abs(math.cos(angle)), abs(math.sin(angle))
+    half_w = (abs(width) * cos_a + abs(height) * sin_a) / 2
+    half_h = (abs(width) * sin_a + abs(height) * cos_a) / 2
+    return [cx - half_w, cy - half_h, cx + half_w, cy + half_h]
 
 
 def normalize_chrome_lens(raw, global_config):
@@ -541,6 +568,7 @@ def normalize_chrome_lens(raw, global_config):
                         "start": line_start,
                         "end": line_end,
                         "bbox": geometry_to_bbox(line.get("geometry")),
+                        "bbox_geometry": line.get("geometry"),
                     })
 
                     search_from = line_start
@@ -562,6 +590,7 @@ def normalize_chrome_lens(raw, global_config):
                             "start": word_start,
                             "end": word_end,
                             "bbox": geometry_to_bbox(word.get("geometry")),
+                            "bbox_geometry": word.get("geometry"),
                         })
                         search_from = word_end
                 if line != (block.get("lines") or [])[-1]:
@@ -573,6 +602,7 @@ def normalize_chrome_lens(raw, global_config):
                     "block_label": "text",
                     "text": text,
                     "bbox": block_bbox,
+                    "bbox_geometry": block.get("geometry"),
                     "sub_items": sub_items,
                     "granularity": "line_word",
                     "bbox_coordinate_type": "normalized",
@@ -603,6 +633,7 @@ def normalize_chrome_lens(raw, global_config):
                 "start": start,
                 "end": end,
                 "bbox": bbox,
+                "bbox_geometry": item.get("geometry"),
             })
         if sep:
             text_parts.append(sep)
@@ -620,6 +651,7 @@ def normalize_chrome_lens(raw, global_config):
         "block_label": "text",
         "text": full_text,
         "bbox": bbox,
+        "bbox_components": sub_items,
         "sub_items": sub_items,
         "granularity": "char",
         "bbox_coordinate_type": "normalized",

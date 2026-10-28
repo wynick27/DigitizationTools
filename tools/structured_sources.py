@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import mmap
 import os
@@ -168,12 +168,15 @@ class BaseStructuredSource:
     def as_headword_items(self):
         if self._headword_items_cache is not None:
             return self._headword_items_cache
-        extractor, ignores, filters = compile_profile(self.profile)
+        effective_profile = self.profile if self.profile.structured_extraction else replace(
+            self.profile, extract_pattern=""
+        )
+        extractor, ignores, filters = compile_profile(effective_profile)
 
         def matching_key(value):
             raw = str(value or "")
             extracted = raw
-            if self.profile.extract_pattern:
+            if effective_profile.extract_pattern:
                 match = extractor.search(raw)
                 if match is None:
                     return "", ()

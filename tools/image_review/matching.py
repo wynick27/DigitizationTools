@@ -93,9 +93,8 @@ class LoadedOcrMapper(TextToBBoxMapper):
         for item in self.page_loader(page_num) or ():
             if not isinstance(item, dict):
                 continue
-            bbox = ImageCoordinateMapper.to_pixels(
-                item.get("bbox"),
-                item.get("bbox_coordinate_type"),
+            bbox = ImageCoordinateMapper.record_to_pixels(
+                item,
                 width,
                 height,
             )

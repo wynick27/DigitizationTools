@@ -18,7 +18,7 @@ class _ProjectionWorker(QThread):
 
     def __init__(self, request_id, paths, profiles, pages, page, ocr_items,
                  ocr_source_id, modes, sources=None, ocr_profiles=None,
-                 adapters=None):
+                 adapters=None, extraction_cache=None):
         super().__init__()
         self.request_id = request_id
         self.paths = dict(paths)
@@ -31,6 +31,7 @@ class _ProjectionWorker(QThread):
         self.sources = dict(sources or {})
         self.adapters = dict(adapters or {})
         self.ocr_profiles = dict(ocr_profiles or self.profiles)
+        self.extraction_cache = extraction_cache or HeadwordExtractionCache()
 
     def _structured(self, side):
         adapter = self.adapters.get(side)
@@ -55,6 +56,10 @@ class _ProjectionWorker(QThread):
         index = source.headword_key_index()
         pieces, entry_ids, matched, missing, reasons = [], [], [], [], []
         locations = []
+        if not index:
+            reasons.append("结构化数据没有有效匹配键，请检查词头规则")
+        if not anchor_items:
+            reasons.append("当前页 OCR 没有提取到有效词头，请检查 OCR 提取规则")
         for anchor in anchor_items:
             candidates = {id(item): item for key in (anchor.key, *anchor.aliases) for item in index.get(key, ())}
             if len(candidates) != 1:
@@ -73,6 +78,8 @@ class _ProjectionWorker(QThread):
             stable = str(item.metadata.get("stable_id", item.order))
             entry_ids.append(stable); matched.append(anchor.raw)
             locations.append({"entry_id": stable, "page": page, "span": anchor.span, "bbox": anchor.metadata.get("bbox")})
+        if missing:
+            reasons.append(f"未匹配 {len(missing)} 个词头：" + "、".join(missing[:8]))
         return PageProjection(
             "\n".join(pieces), page, tuple(entry_ids), tuple(matched), tuple(missing),
             (), tuple(reasons), tuple(locations), True,
@@ -87,7 +94,7 @@ class _ProjectionWorker(QThread):
             sources = {side: self._load_source(side) for side in ("left", "right")}
             if self.isInterruptionRequested():
                 return
-            extraction_cache = HeadwordExtractionCache()
+            extraction_cache = self.extraction_cache
             projection_service = PageProjectionService()
             projections = {"left": None, "right": None}
             reasons = []
@@ -147,6 +154,7 @@ class _ProjectionWorker(QThread):
                 "readonly_right": structured["right"],
                 "sources": sources,
                 "reasons": tuple(dict.fromkeys(reasons)),
+                "extraction_cache": self.extraction_cache,
             })
         except Exception as exc:
             self.failed.emit(self.request_id, str(exc))
@@ -165,6 +173,7 @@ class StructuredProjectionController(QObject):
         self.worker = None
         self._retired_workers = []
         self.request_id = 0
+        self._extraction_cache = None
 
     def configure(self, left_path, right_path, left_profile, right_profile, adapters=None):
         paths = {"left": left_path or "", "right": right_path or ""}
@@ -183,6 +192,7 @@ class StructuredProjectionController(QObject):
         if changed or adapters_changed:
             self.cancel()
             self.sources = {}
+            self._extraction_cache = None
 
     def is_structured(self, side):
         path = self.paths.get(side, "")
@@ -199,7 +209,11 @@ class StructuredProjectionController(QObject):
             {"left": left_pages, "right": right_pages}, page,
             ocr_items, ocr_source_id, modes or {}, self.sources, ocr_profiles,
             self.adapters,
+            self._extraction_cache,
         )
+        # Transfer ownership so an interrupted worker never shares mutable cache
+        # state with a newer request.
+        self._extraction_cache = None
         self.worker.ready.connect(self._on_ready)
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_finished)
@@ -224,6 +238,7 @@ class StructuredProjectionController(QObject):
         if request_id != self.request_id:
             return
         self.sources = payload.get("sources", self.sources)
+        self._extraction_cache = payload.pop("extraction_cache", None)
         self.projection_ready.emit(payload)
 
     def _on_failed(self, request_id, message):

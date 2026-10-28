@@ -16,6 +16,27 @@ class ImageCoordinateMapper:
     """Convert persisted OCR coordinates to canonical original-image pixels."""
 
     @staticmethod
+    def record_to_pixels(record, width, height, coordinate_type=None):
+        from ocr.ocr_engines import geometry_to_bbox
+
+        geometry = record.get("bbox_geometry")
+        if geometry and width > 0 and height > 0:
+            return geometry_to_bbox(geometry, (width, height))
+        components = record.get("bbox_components")
+        if components:
+            boxes = [ImageCoordinateMapper.record_to_pixels(part, width, height,
+                     record.get("bbox_coordinate_type") or coordinate_type)
+                     for part in components]
+            boxes = [box for box in boxes if box]
+            if boxes:
+                return [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                        max(b[2] for b in boxes), max(b[3] for b in boxes)]
+        return ImageCoordinateMapper.to_pixels(
+            record.get("bbox"), record.get("bbox_coordinate_type") or coordinate_type,
+            width, height,
+        )
+
+    @staticmethod
     def to_pixels(bbox, coordinate_type, width, height):
         if not bbox or len(bbox) != 4:
             return None

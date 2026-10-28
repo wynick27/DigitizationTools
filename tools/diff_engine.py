@@ -305,3 +305,124 @@ class DiffEngine:
 
 
 DEFAULT_DIFF_ENGINE = DiffEngine()
+
+
+def map_position_through_opcodes(opcodes, position, source_is_left=True):
+    if not opcodes:
+        return int(position)
+    position = max(0, int(position))
+    for _tag, i1, i2, j1, j2 in opcodes:
+        source_start, source_end = (i1, i2) if source_is_left else (j1, j2)
+        target_start, target_end = (j1, j2) if source_is_left else (i1, i2)
+        if position < source_start:
+            return target_start
+        if source_start <= position <= source_end:
+            source_length = source_end - source_start
+            target_length = target_end - target_start
+            if source_length <= 0:
+                return target_start
+            offset = min(source_length, position - source_start)
+            if source_length == target_length:
+                return target_start + offset
+            return target_start + round(offset * target_length / source_length)
+    last = opcodes[-1]
+    return last[4] if source_is_left else last[2]
+
+
+def map_scroll_position_through_opcodes(
+    opcodes,
+    position,
+    left_text,
+    right_text,
+    source_is_left=True,
+    min_anchor_length=8,
+    min_meaningful_chars=4,
+):
+    """Map a scroll position using substantial equal text as stable anchors.
+
+    ``None`` means that the documents have no reliable common anchor and the
+    caller should synchronize by scrollbar proportion instead. Short or
+    punctuation-only matches are deliberately ignored because SequenceMatcher
+    can otherwise align unrelated pages around incidental characters.
+    """
+    if not opcodes:
+        return None
+
+    source_text, target_text = (
+        (left_text, right_text) if source_is_left else (right_text, left_text)
+    )
+    anchors = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag != "equal":
+            continue
+        source_start, source_end = (i1, i2) if source_is_left else (j1, j2)
+        target_start, target_end = (j1, j2) if source_is_left else (i1, i2)
+        source_chunk = source_text[source_start:source_end]
+        target_chunk = target_text[target_start:target_end]
+        source_meaningful = sum(char.isalnum() for char in source_chunk)
+        target_meaningful = sum(char.isalnum() for char in target_chunk)
+        has_letters = any(char.isalpha() for char in source_chunk) and any(
+            char.isalpha() for char in target_chunk
+        )
+        compact_source = source_chunk.strip()
+        compact_target = target_chunk.strip()
+        is_complete_word_anchor = (
+            compact_source == compact_target
+            and len(compact_source) >= 6
+            and compact_source.isalpha()
+        )
+        if (
+            (
+                not is_complete_word_anchor
+                and max(source_end - source_start, target_end - target_start)
+                < min_anchor_length
+            )
+            or min(source_meaningful, target_meaningful) < min_meaningful_chars
+            or not has_letters
+        ):
+            continue
+        anchors.append((source_start, source_end, target_start, target_end))
+
+    if not anchors:
+        return None
+
+    position = max(0, min(int(position), len(source_text)))
+
+    def interpolate(value, source_start, source_end, target_start, target_end):
+        if source_end <= source_start:
+            return target_start
+        ratio = (value - source_start) / (source_end - source_start)
+        return round(target_start + ratio * (target_end - target_start))
+
+    previous_source = 0
+    previous_target = 0
+    for source_start, source_end, target_start, target_end in anchors:
+        if position < source_start:
+            mapped = interpolate(
+                position,
+                previous_source,
+                source_start,
+                previous_target,
+                target_start,
+            )
+            return max(0, min(mapped, len(target_text)))
+        if position <= source_end:
+            mapped = interpolate(
+                position,
+                source_start,
+                source_end,
+                target_start,
+                target_end,
+            )
+            return max(0, min(mapped, len(target_text)))
+        previous_source = source_end
+        previous_target = target_end
+
+    mapped = interpolate(
+        position,
+        previous_source,
+        len(source_text),
+        previous_target,
+        len(target_text),
+    )
+    return max(0, min(mapped, len(target_text)))

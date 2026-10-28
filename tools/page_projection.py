@@ -140,8 +140,18 @@ class PageProjectionService:
         reasons = []
         locations = []
 
-        for anchor in anchor_result.items:
-            segments = entry_body_segments(anchor_result.items, anchor, anchor_pages)
+        if not structured_index:
+            reasons.append("结构化数据没有有效匹配键，请检查词头提取、忽略和归一化规则")
+        if not any(item.key for item in anchor_result.items):
+            reasons.append("分页文本没有有效词头，请检查提取正则及捕获组")
+
+        for index, anchor in enumerate(anchor_result.items):
+            if anchor.page is None or anchor.page > page:
+                continue
+            following = anchor_result.items[index + 1] if index + 1 < len(anchor_result.items) else None
+            if following is not None and following.page is not None and following.page < page:
+                continue
+            segments = entry_body_segments(anchor_result.items, anchor, anchor_pages, index)
             segment_pages = [segment_page for segment_page, _start, _end in segments]
             if page not in segment_pages and anchor.page != page:
                 continue
@@ -153,6 +163,8 @@ class PageProjectionService:
             target = next(iter(candidates.values())) if len(candidates) == 1 else None
             if target is None:
                 missing.append(anchor.raw)
+                if len(candidates) > 1:
+                    reasons.append(f"{anchor.raw}: 匹配到多个结构化词条，需确认归属")
                 continue
             stable_id = str(target.metadata.get("stable_id", target.order))
             raw_body = structured_source.get_body(target.order)
@@ -185,6 +197,10 @@ class PageProjectionService:
                 "source_item": anchor,
             })
 
+        if missing:
+            reasons.append(f"未匹配 {len(missing)} 个词头：" + "、".join(missing[:8]))
+        if not matched and not missing and not reasons:
+            reasons.append("当前页没有可用于投影的词头或延续词条")
         result = PageProjection(
             text="\n".join(pieces),
             page=int(page),

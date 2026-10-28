@@ -21,6 +21,16 @@ def to_py_pos(text, position):
     return len(raw.decode("utf-16-le", errors="ignore"))
 
 
+def qt_position_map(text):
+    """Return Python-index to UTF-16 position mapping in one pass."""
+    positions = [0]
+    qt_position = 0
+    for char in str(text or ""):
+        qt_position += 2 if ord(char) > 0xFFFF else 1
+        positions.append(qt_position)
+    return positions
+
+
 class SharedDiffHighlighter(QSyntaxHighlighter):
     def __init__(self, document):
         super().__init__(document)
@@ -144,6 +154,7 @@ class SharedDiffTextEdit(QPlainTextEdit):
     apply_patch_signal = pyqtSignal(tuple, str)
     push_patch_signal = pyqtSignal(tuple, str)
     zoom_signal = pyqtSignal(int)
+    user_scroll_signal = pyqtSignal()
 
     def __init__(self, side="left", parent=None):
         super().__init__(parent)
@@ -166,7 +177,20 @@ class SharedDiffTextEdit(QPlainTextEdit):
             self.zoom_signal.emit(event.angleDelta().y())
             event.accept()
             return
+        self.user_scroll_signal.emit()
         super().wheelEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in {
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_PageUp,
+            Qt.Key.Key_PageDown,
+            Qt.Key.Key_Home,
+            Qt.Key.Key_End,
+        }:
+            self.user_scroll_signal.emit()
+        super().keyPressEvent(event)
 
     def line_number_area_width(self):
         digits = len(str(max(1, self.blockCount())))
@@ -226,6 +250,9 @@ class SharedDiffTextEdit(QPlainTextEdit):
 
     def get_opcode_at_position(self, point):
         index = to_py_pos(self.toPlainText(), self.cursorForPosition(point).position())
+        return self.get_opcode_at_index(index)
+
+    def get_opcode_at_index(self, index):
         for opcode in self.diff_opcodes:
             tag, i1, i2, j1, j2 = opcode
             if tag == "equal":
@@ -361,12 +388,3 @@ class DiffEditorPair(QWidget):
     def _zoom(self, delta):
         for editor in (self.left, self.right):
             editor.zoomIn(1) if delta > 0 else editor.zoomOut(1)
-
-def qt_position_map(text):
-    """Return Python-index to UTF-16 position mapping in one pass."""
-    positions = [0]
-    qt_position = 0
-    for char in str(text or ""):
-        qt_position += 2 if ord(char) > 0xFFFF else 1
-        positions.append(qt_position)
-    return positions

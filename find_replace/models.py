@@ -7,10 +7,10 @@ from PyQt6.QtGui import (
 )
 
 class ReviewTableModel(QAbstractTableModel):
-    def __init__(self, data):
+    def __init__(self, data, headers=None):
         super().__init__()
         self._data = data # List of dicts
-        self._headers = ["", "Page", "Line", "Col", "Change Context"]
+        self._headers = headers or ["", "Page", "Line", "Col", "Change Context"]
 
     def rowCount(self, parent=None):
         return len(self._data)

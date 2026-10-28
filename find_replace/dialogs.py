@@ -20,9 +20,148 @@ from PyQt6.QtGui import (
     QTextCursor, QKeySequence, QShortcut
 )
 
-from .models import ReviewTableModel, HtmlDelegate, to_qt_pos
+from .models import ReviewTableModel, HtmlDelegate, to_py_pos, to_qt_pos
 from .workers import ReviewDiffWorker
 from .templates import TemplateManager, TemplateEditorDialog
+
+
+def _replace_editor_matches(editor, source_text, matches, replacement_for_match):
+    """Apply Python-regex spans to a Qt document as one undoable edit."""
+    cursor = editor.textCursor()
+    cursor.beginEditBlock()
+    count = 0
+    try:
+        for match in reversed(matches):
+            try:
+                replacement = replacement_for_match(match)
+                start, end = match.span()
+                cursor.setPosition(to_qt_pos(source_text, start))
+                cursor.setPosition(
+                    to_qt_pos(source_text, end),
+                    QTextCursor.MoveMode.KeepAnchor,
+                )
+                cursor.insertText(replacement)
+                count += 1
+            except Exception:
+                continue
+    finally:
+        cursor.endEditBlock()
+    return count
+
+
+class ReplaceExecutionHistoryDialog(QDialog):
+    """Standalone, persistent log of executed find/replace operations."""
+
+    def __init__(self, main_window):
+        super().__init__(main_window)
+        self.mainwindow = main_window
+        self.setModal(False)
+        self.resize(760, 520)
+        self.setWindowTitle(self._text("history_window_title"))
+
+        layout = QVBoxLayout(self)
+        self.execution_history_list = QListWidget()
+        self.execution_history_list.currentRowChanged.connect(
+            self.show_execution_history_detail
+        )
+        layout.addWidget(self.execution_history_list, 2)
+
+        self.execution_history_detail = QPlainTextEdit()
+        self.execution_history_detail.setReadOnly(True)
+        layout.addWidget(self.execution_history_detail, 1)
+
+        buttons = QHBoxLayout()
+        btn_refresh = QPushButton(self._history_text("refresh"))
+        btn_refresh.clicked.connect(self.refresh_execution_history)
+        btn_clear = QPushButton(self._history_text("clear"))
+        btn_clear.clicked.connect(self.clear_execution_history)
+        btn_close = QPushButton(self._text("close"))
+        btn_close.clicked.connect(self.close)
+        buttons.addWidget(btn_refresh)
+        buttons.addWidget(btn_clear)
+        buttons.addStretch()
+        buttons.addWidget(btn_close)
+        layout.addLayout(buttons)
+        self.refresh_execution_history()
+
+    def _text(self, key):
+        return self.mainwindow.get_text(f"fr_{key}")
+
+    def _history_text(self, key):
+        return self.mainwindow.get_text(f"fr_history_{key}")
+
+    def refresh_execution_history(self):
+        self.execution_history_list.clear()
+        history = self.mainwindow.global_config.get(
+            "replace_execution_history", []
+        )
+        for record in history:
+            find_text = str(record.get("find", "")).replace("\n", "\\n")
+            replace_text = str(record.get("replace", "")).replace("\n", "\\n")
+            if len(find_text) > 36:
+                find_text = find_text[:33] + "..."
+            if len(replace_text) > 36:
+                replace_text = replace_text[:33] + "..."
+            side = self._history_text(f'side_{record.get("side", "right")}')
+            scope = self._history_text(f'scope_{record.get("scope", "current")}')
+            item = QListWidgetItem(
+                f'{record.get("timestamp", "")} | {side} | {scope} | '
+                f'{record.get("count", 0)} {self._history_text("times")} | '
+                f'{find_text} -> {replace_text}'
+            )
+            item.setData(Qt.ItemDataRole.UserRole, record)
+            self.execution_history_list.addItem(item)
+        if self.execution_history_list.count():
+            self.execution_history_list.setCurrentRow(0)
+        else:
+            self.execution_history_detail.clear()
+
+    def show_execution_history_detail(self, row):
+        item = self.execution_history_list.item(row)
+        if item is None:
+            self.execution_history_detail.clear()
+            return
+        record = item.data(Qt.ItemDataRole.UserRole) or {}
+        side = self._history_text(f'side_{record.get("side", "right")}')
+        scope = self._history_text(f'scope_{record.get("scope", "current")}')
+        lines = [
+            f'{self._history_text("time")}: {record.get("timestamp", "")}',
+            f'{self._history_text("target")}: {side}',
+            f'{self._history_text("scope")}: {scope}',
+            f'{self._history_text("count")}: {record.get("count", 0)}',
+            f'{self._history_text("mode")}: {record.get("mode", "")}',
+            f'{self._history_text("find")}: {record.get("find", "")}',
+            f'{self._history_text("replace")}: {record.get("replace", "")}',
+        ]
+        description = record.get("description")
+        if description:
+            lines.append(
+                f'{self._history_text("description")}: {description}'
+            )
+        details = record.get("details") or []
+        if details:
+            lines.extend(("", self._history_text("executed")))
+            for detail in details:
+                lines.append(
+                    f'- {detail.get("find", "")} -> '
+                    f'{detail.get("replace", "")}'
+                )
+        self.execution_history_detail.setPlainText("\n".join(lines))
+
+    def clear_execution_history(self):
+        if not self.mainwindow.global_config.get("replace_execution_history"):
+            return
+        answer = QMessageBox.question(
+            self,
+            self._history_text("clear_title"),
+            self._history_text("clear_confirm"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.mainwindow.global_config["replace_execution_history"] = []
+        self.mainwindow.config_manager.save()
+        self.refresh_execution_history()
 
 class ReviewDialog(QDialog):
     def __init__(self, parent=None, replacements=None):
@@ -108,12 +247,17 @@ class ReviewDialog(QDialog):
 
 
 class FindReplaceDialog(QDialog):
+    MODE_NORMAL = "normal"
+    MODE_REGEX_GROUP = "regex_group"
+    MODE_PYTHON = "python"
+    MODE_TRANSLATE = "translate"
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Find and Replace")
+        self.mainwindow = parent
+        self.setWindowTitle(self._text("window_title"))
         self.resize(500, 450)
         self.setModal(False)
-        self.mainwindow = parent
         self.init_ui()
 
     def init_ui(self):
@@ -126,33 +270,29 @@ class FindReplaceDialog(QDialog):
         # Tab 1: Standard
         self.tab_standard = QWidget()
         self.init_tab_standard()
-        self.tabs.addTab(self.tab_standard, "Standard / Regex")
+        self.tabs.addTab(self.tab_standard, self._text("tab_standard"))
         
         self.tab_batch = QWidget()
         self.init_tab_batch()
-        self.tabs.addTab(self.tab_batch, "Batch / Templates")
+        self.tabs.addTab(self.tab_batch, self._text("tab_batch"))
         
         # Tab: Diff Filter
         self.tab_diff = QWidget()
         self.init_tab_diff()
-        self.tabs.addTab(self.tab_diff, "Diff Filter")
-
-        self.tab_history = QWidget()
-        self.init_tab_history()
-        self.tabs.addTab(self.tab_history, self._history_text("tab"))
+        self.tabs.addTab(self.tab_diff, self._text("tab_diff"))
         
         # Scope Selection
-        self.scope_group = QGroupBox("Target Text")
+        self.scope_group = QGroupBox(self._text("target_text"))
         scope_layout = QHBoxLayout(self.scope_group)
-        self.rb_left = QRadioButton("Left Text")
-        self.rb_right = QRadioButton("Right Text")
+        self.rb_left = QRadioButton(self._text("left_text"))
+        self.rb_right = QRadioButton(self._text("right_text"))
         self.rb_right.setChecked(True)
         scope_layout.addWidget(self.rb_left)
         scope_layout.addWidget(self.rb_right)
         main_layout.addWidget(self.scope_group)
         
         # Review Area (Integrated)
-        self.review_group = QGroupBox("Review Replacements")
+        self.review_group = QGroupBox(self._text("review_replacements"))
         self.review_group.setVisible(False)
         rev_layout = QVBoxLayout(self.review_group)
         
@@ -161,11 +301,11 @@ class FindReplaceDialog(QDialog):
         h_sel = QHBoxLayout(self.review_top_widget)
         h_sel.setContentsMargins(0,0,0,0)
         
-        self.btn_sel_all = QPushButton("Select All")
+        self.btn_sel_all = QPushButton(self._text("select_all"))
         self.btn_sel_all.clicked.connect(self.select_all_review)
-        self.btn_sel_none = QPushButton("Select None")
+        self.btn_sel_none = QPushButton(self._text("select_none"))
         self.btn_sel_none.clicked.connect(self.deselect_all_review)
-        self.btn_sel_toggle = QPushButton("Toggle Selection (Space)")
+        self.btn_sel_toggle = QPushButton(self._text("toggle_selection"))
         self.btn_sel_toggle.clicked.connect(self.toggle_review_selection)
         self.btn_sel_toggle.setShortcut("Space")
         
@@ -180,7 +320,10 @@ class FindReplaceDialog(QDialog):
         self.review_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.review_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.review_table.verticalHeader().setVisible(False)
-        self.review_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.review_table.verticalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Interactive
+        )
+        self.review_table.verticalHeader().setDefaultSectionSize(64)
         self.review_table.horizontalHeader().setStretchLastSection(True)
         # Custom Delegate
         self.review_table.setItemDelegate(HtmlDelegate(self.review_table))
@@ -191,9 +334,9 @@ class FindReplaceDialog(QDialog):
         rev_layout.addWidget(self.review_table)
         
         h_rev = QHBoxLayout()
-        self.btn_rev_apply = QPushButton("Apply Selected")
+        self.btn_rev_apply = QPushButton(self._text("apply_selected"))
         self.btn_rev_apply.clicked.connect(self.apply_review_selection)
-        self.btn_rev_cancel = QPushButton("Cancel Review")
+        self.btn_rev_cancel = QPushButton(self._text("cancel_review"))
         self.btn_rev_cancel.clicked.connect(self.close_review)
         h_rev.addWidget(self.btn_rev_apply)
         h_rev.addWidget(self.btn_rev_cancel)
@@ -211,6 +354,35 @@ class FindReplaceDialog(QDialog):
         
         # Load History
         self.load_history()
+
+    def _text(self, key):
+        return self.mainwindow.get_text(f"fr_{key}")
+
+    @classmethod
+    def _mode_id_from_text(cls, text):
+        value = str(text or "")
+        if "Python Lambda" in value:
+            return cls.MODE_PYTHON
+        if "Regex Group" in value:
+            return cls.MODE_REGEX_GROUP
+        if "Translate" in value:
+            return cls.MODE_TRANSLATE
+        return cls.MODE_NORMAL
+
+    def _replacement_mode(self):
+        return (
+            self.combo_repl_mode.currentData()
+            or self._mode_id_from_text(self.combo_repl_mode.currentText())
+        )
+
+    def _review_headers(self):
+        return [
+            "",
+            self._text("header_page"),
+            self._text("header_line"),
+            self._text("header_column"),
+            self._text("header_context"),
+        ]
         
     def load_history(self):
         """Load Find/Replace history from global config"""
@@ -224,104 +396,7 @@ class FindReplaceDialog(QDialog):
         self.cb_replace.clear()
         self.cb_replace.addItems(r_hist)
         self.cb_replace.setCurrentIndex(-1)
-        self.refresh_execution_history()
         
-    def init_tab_history(self):
-        layout = QVBoxLayout(self.tab_history)
-        self.execution_history_list = QListWidget()
-        self.execution_history_list.currentRowChanged.connect(
-            self.show_execution_history_detail
-        )
-        layout.addWidget(self.execution_history_list, 2)
-
-        self.execution_history_detail = QPlainTextEdit()
-        self.execution_history_detail.setReadOnly(True)
-        layout.addWidget(self.execution_history_detail, 1)
-
-        buttons = QHBoxLayout()
-        btn_refresh = QPushButton(self._history_text("refresh"))
-        btn_refresh.clicked.connect(self.refresh_execution_history)
-        btn_clear = QPushButton(self._history_text("clear"))
-        btn_clear.clicked.connect(self.clear_execution_history)
-        buttons.addWidget(btn_refresh)
-        buttons.addWidget(btn_clear)
-        buttons.addStretch()
-        layout.addLayout(buttons)
-
-    def _history_text(self, key):
-        return self.mainwindow.get_text(f"fr_history_{key}")
-
-    def refresh_execution_history(self):
-        if not hasattr(self, "execution_history_list"):
-            return
-        self.execution_history_list.clear()
-        history = self.mainwindow.global_config.get("replace_execution_history", [])
-        for record in history:
-            find_text = str(record.get("find", "")).replace("\n", "\\n")
-            replace_text = str(record.get("replace", "")).replace("\n", "\\n")
-            if len(find_text) > 36:
-                find_text = find_text[:33] + "..."
-            if len(replace_text) > 36:
-                replace_text = replace_text[:33] + "..."
-            side = self._history_text(f'side_{record.get("side", "right")}')
-            scope = self._history_text(f'scope_{record.get("scope", "current")}')
-            item = QListWidgetItem(
-                f'{record.get("timestamp", "")} | {side} | {scope} | '
-                f'{record.get("count", 0)} {self._history_text("times")} | '
-                f'{find_text} -> {replace_text}'
-            )
-            item.setData(Qt.ItemDataRole.UserRole, record)
-            self.execution_history_list.addItem(item)
-        if self.execution_history_list.count():
-            self.execution_history_list.setCurrentRow(0)
-        else:
-            self.execution_history_detail.clear()
-
-    def show_execution_history_detail(self, row):
-        item = self.execution_history_list.item(row)
-        if item is None:
-            self.execution_history_detail.clear()
-            return
-        record = item.data(Qt.ItemDataRole.UserRole) or {}
-        side = self._history_text(f'side_{record.get("side", "right")}')
-        scope = self._history_text(f'scope_{record.get("scope", "current")}')
-        lines = [
-            f'{self._history_text("time")}: {record.get("timestamp", "")}',
-            f'{self._history_text("target")}: {side}',
-            f'{self._history_text("scope")}: {scope}',
-            f'{self._history_text("count")}: {record.get("count", 0)}',
-            f'{self._history_text("mode")}: {record.get("mode", "")}',
-            f'{self._history_text("find")}: {record.get("find", "")}',
-            f'{self._history_text("replace")}: {record.get("replace", "")}',
-        ]
-        description = record.get("description")
-        if description:
-            lines.append(f'{self._history_text("description")}: {description}')
-        details = record.get("details") or []
-        if details:
-            lines.append("")
-            lines.append(self._history_text("executed"))
-            for detail in details:
-                lines.append(
-                    f'- {detail.get("find", "")} -> {detail.get("replace", "")}'
-                )
-        self.execution_history_detail.setPlainText("\n".join(lines))
-
-    def clear_execution_history(self):
-        if not self.mainwindow.global_config.get("replace_execution_history"):
-            return
-        answer = QMessageBox.question(
-            self,
-            self._history_text("clear_title"),
-            self._history_text("clear_confirm"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self.mainwindow.global_config["replace_execution_history"] = []
-        self.mainwindow.config_manager.save()
-        self.refresh_execution_history()
-
     def record_replace_execution(
         self,
         count,
@@ -354,7 +429,11 @@ class FindReplaceDialog(QDialog):
         history.insert(0, record)
         self.mainwindow.global_config["replace_execution_history"] = history[:100]
         self.mainwindow.config_manager.save()
-        self.refresh_execution_history()
+        history_dialog = getattr(
+            self.mainwindow, "replace_execution_history_dialog", None
+        )
+        if history_dialog is not None and history_dialog.isVisible():
+            history_dialog.refresh_execution_history()
 
     def save_search_history(self):
         """Save current find/replace terms to history"""
@@ -410,13 +489,13 @@ class FindReplaceDialog(QDialog):
         h_inputs = QHBoxLayout()
         
         # Find
-        self.lbl_find = QLabel("Find:")
+        self.lbl_find = QLabel(self._text("find"))
         self.cb_find = QComboBox()
         self.cb_find.setEditable(True)
         self.cb_find.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         
         # Replace
-        self.lbl_replace = QLabel("Replace:")
+        self.lbl_replace = QLabel(self._text("replace"))
         self.cb_replace = QComboBox()
         self.cb_replace.setEditable(True)
         self.cb_replace.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -429,7 +508,7 @@ class FindReplaceDialog(QDialog):
         layout.addLayout(h_inputs, 0, 0, 1, 2)
         
         # Row 1: Source Chars (Hidden by default) - Translate Mode
-        self.lbl_src_chars = QLabel("Source Chars:")
+        self.lbl_src_chars = QLabel(self._text("source_chars"))
         self.cb_src_chars = QComboBox()
         self.cb_src_chars.setEditable(True)
         self.lbl_src_chars.setVisible(False)
@@ -442,10 +521,10 @@ class FindReplaceDialog(QDialog):
 
         # Row 2: Options
         opt_layout = QHBoxLayout()
-        self.chk_case = QCheckBox("Case Sensitive")
-        self.chk_word = QCheckBox("Whole Word")
-        self.chk_regex = QCheckBox("Regex")
-        self.chk_extended = QCheckBox("Extended (\\n, \\t)")
+        self.chk_case = QCheckBox(self._text("case_sensitive"))
+        self.chk_word = QCheckBox(self._text("whole_word"))
+        self.chk_regex = QCheckBox(self._text("regex"))
+        self.chk_extended = QCheckBox(self._text("extended"))
         
         opt_layout.addWidget(self.chk_case)
         opt_layout.addWidget(self.chk_word)
@@ -455,58 +534,73 @@ class FindReplaceDialog(QDialog):
         
         # Row 3: Replace Mode
         h = QHBoxLayout()
-        h.addWidget(QLabel("Replace Mode:"))
+        h.addWidget(QLabel(self._text("replace_mode")))
         self.combo_repl_mode = QComboBox()
-        self.combo_repl_mode.addItems(["Normal", "Regex Group ($1)", "Python Lambda (match -> str)", "Translate (Char -> Char)"])
+        self.combo_repl_mode.addItem(
+            self._text("mode_normal"), self.MODE_NORMAL
+        )
+        self.combo_repl_mode.addItem(
+            self._text("mode_regex_group"), self.MODE_REGEX_GROUP
+        )
+        self.combo_repl_mode.addItem(
+            self._text("mode_python"), self.MODE_PYTHON
+        )
+        self.combo_repl_mode.addItem(
+            self._text("mode_translate"), self.MODE_TRANSLATE
+        )
         self.combo_repl_mode.currentTextChanged.connect(self.on_mode_changed)
         h.addWidget(self.combo_repl_mode)
         layout.addLayout(h, 3, 0, 1, 2)
         
         # Row 4: Actions
-        bg_act = QGroupBox("Actions")
+        bg_act = QGroupBox(self._text("actions"))
         v_act = QVBoxLayout(bg_act)
         
         # Row 1: Find Next | Replace (Current)
         h_row1 = QHBoxLayout()
-        btn_find = QPushButton("Find Next")
+        btn_find = QPushButton(self._text("find_next"))
         btn_find.clicked.connect(self.on_find_next)
-        btn_repl = QPushButton("Replace")
+        btn_repl = QPushButton(self._text("replace_button"))
         btn_repl.clicked.connect(self.on_replace)
         h_row1.addWidget(btn_find)
         h_row1.addWidget(btn_repl)
         
         # Row 2: Find All (Page) | Find All (Global)
         h_row2 = QHBoxLayout()
-        btn_find_all_page = QPushButton("Find All (Page)")
+        btn_find_all_page = QPushButton(self._text("find_all_page"))
         btn_find_all_page.clicked.connect(self.on_find_all_page)
-        btn_find_all_global = QPushButton("Find All (Global)")
+        btn_find_all_global = QPushButton(self._text("find_all_global"))
         btn_find_all_global.clicked.connect(self.on_find_all_global)
         h_row2.addWidget(btn_find_all_page)
         h_row2.addWidget(btn_find_all_global)
         
         # Row 3: Count (Page) | Count (Global)
         h_row3 = QHBoxLayout()
-        btn_count_page = QPushButton("Count (Page)")
+        btn_count_page = QPushButton(self._text("count_page"))
         btn_count_page.clicked.connect(self.on_count_page)
-        btn_count_global = QPushButton("Count (Global)")
+        btn_count_global = QPushButton(self._text("count_global"))
         btn_count_global.clicked.connect(self.on_count_global)
         h_row3.addWidget(btn_count_page)
         h_row3.addWidget(btn_count_global)
         
         # Row 4: Replace All (Page) | Replace All (Global)
         h_row4 = QHBoxLayout()
-        btn_repl_all = QPushButton("Replace All (Page)")
+        btn_repl_all = QPushButton(self._text("replace_all_page"))
         btn_repl_all.clicked.connect(self.on_replace_all_page)
-        btn_repl_global = QPushButton("Replace All (Global)")
+        btn_repl_global = QPushButton(self._text("replace_all_global"))
         btn_repl_global.clicked.connect(self.on_replace_all_global)
         h_row4.addWidget(btn_repl_all)
         h_row4.addWidget(btn_repl_global)
+
+        self.btn_undo_global = QPushButton(self._text("undo_global"))
+        self.btn_undo_global.clicked.connect(self.undo_last_global_replace)
+        self.update_global_undo_button()
         
         # Row 5: Review (Page) | Review (Global)
         h_row5 = QHBoxLayout()
-        btn_review = QPushButton("Review (Page)")
+        btn_review = QPushButton(self._text("review_page"))
         btn_review.clicked.connect(lambda: self.on_review(is_global=False))
-        btn_review_global = QPushButton("Review (Global)")
+        btn_review_global = QPushButton(self._text("review_global"))
         btn_review_global.clicked.connect(lambda: self.on_review(is_global=True))
         h_row5.addWidget(btn_review)
         h_row5.addWidget(btn_review_global)
@@ -517,32 +611,45 @@ class FindReplaceDialog(QDialog):
         v_act.addLayout(h_row3)
         v_act.addLayout(h_row4)
         v_act.addLayout(h_row5)
+        v_act.addWidget(self.btn_undo_global)
         
         layout.addWidget(bg_act, 4, 0, 1, 2)
         
         layout.setRowStretch(5, 1)
         
-    def on_mode_changed(self, text):
-        if "Translate" in text:
+    def on_mode_changed(self, _text):
+        if self._replacement_mode() == self.MODE_TRANSLATE:
             # Change Labels
-            self.tabs.setTabText(0, "Translate")
-            self.lbl_find.setText("Filter (Optional):")
-            self.lbl_replace.setText("Target Chars:")
-            self.cb_find.setPlaceholderText("Filter Pattern (or leave empty)")
-            self.cb_replace.setPlaceholderText("Target characters")
+            self.tabs.setTabText(0, self._text("tab_translate"))
+            self.lbl_find.setText(self._text("filter_optional"))
+            self.lbl_replace.setText(self._text("target_chars"))
+            self.cb_find.setPlaceholderText(self._text("filter_placeholder"))
+            self.cb_replace.setPlaceholderText(self._text("target_chars_placeholder"))
 
             # Show Source Chars
             self.lbl_src_chars.setVisible(True)
             self.cb_src_chars.setVisible(True)
         else:
-             self.tabs.setTabText(0, "Standard / Regex")
-             self.lbl_find.setText("Find:")
-             self.lbl_replace.setText("Replace:")
+             self.tabs.setTabText(0, self._text("tab_standard"))
+             self.lbl_find.setText(self._text("find"))
+             self.lbl_replace.setText(self._text("replace"))
              self.cb_find.setPlaceholderText("")
              self.cb_replace.setPlaceholderText("")
              
              self.lbl_src_chars.setVisible(False)
              self.cb_src_chars.setVisible(False)
+
+    def undo_last_global_replace(self):
+        if self.mainwindow.undo_global():
+            self.status_label.setText(self._text("global_undo_done"))
+        self.update_global_undo_button()
+
+    def update_global_undo_button(self):
+        button = getattr(self, "btn_undo_global", None)
+        if button is not None:
+            button.setEnabled(
+                getattr(self.mainwindow, "global_history_index", -1) > 0
+            )
 
     def on_find_next(self):
         self.save_search_history()
@@ -554,7 +661,7 @@ class FindReplaceDialog(QDialog):
         
         # Search from current position
         text = editor.toPlainText()
-        pos = cursor.position()
+        pos = to_py_pos(text, cursor.position())
         
         match = regex.search(text, pos)
         
@@ -564,13 +671,13 @@ class FindReplaceDialog(QDialog):
             
         if match:
             start, end = match.span()
-            cursor.setPosition(start)
-            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-            editor.setTextCursor(cursor)
-            editor.ensureCursorVisible()
-            self.status_label.setText(f"Found match at {start}-{end}")
+            side = "left" if self.rb_left.isChecked() else "right"
+            self.mainwindow.reveal_source_span(side, start, end)
+            self.status_label.setText(
+                self._text("found_at").format(start=start, end=end)
+            )
         else:
-            self.status_label.setText("No match found.")
+            self.status_label.setText(self._text("no_matches"))
 
     def on_replace(self):
         self.save_search_history()
@@ -602,14 +709,14 @@ class FindReplaceDialog(QDialog):
             new_text = ""
             
             # Resolve replacement
-            repl_mode = self.combo_repl_mode.currentText()
+            repl_mode = self._replacement_mode()
             try:
-                if "Python Lambda" in repl_mode:
+                if repl_mode == self.MODE_PYTHON:
                     user_lambda = eval(f"lambda match: {repl_text}")
                     new_text = str(user_lambda(match))
-                elif "Regex Group" in repl_mode:
+                elif repl_mode == self.MODE_REGEX_GROUP:
                     new_text = match.expand(repl_text)
-                elif "Translate" in repl_mode:
+                elif repl_mode == self.MODE_TRANSLATE:
                      src = self.cb_src_chars.currentText()
                      tgt = self.cb_replace.currentText()
                      table = str.maketrans(src, tgt)
@@ -623,7 +730,7 @@ class FindReplaceDialog(QDialog):
                 return
 
             cursor.insertText(new_text)
-            self.status_label.setText("Replaced.")
+            self.status_label.setText(self._text("replaced"))
             
             # Find next?
             self.on_find_next()
@@ -638,8 +745,8 @@ class FindReplaceDialog(QDialog):
     def on_replace_all_global(self):
         self.save_search_history()
         # Confirm
-        ret = QMessageBox.warning(self, "Global Replace", 
-            "This will replace ALL occurrences in the PROEJCT. \nEnsure you have reviewed or are confident.\nContinue?",
+        ret = QMessageBox.warning(self, self._text("global_replace_title"),
+            self._text("global_replace_confirm"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if ret == QMessageBox.StandardButton.No: return
         
@@ -653,23 +760,23 @@ class FindReplaceDialog(QDialog):
         regex = self._compile_regex_from_ui()
         if not regex: return
         
-        repl_mode = self.combo_repl_mode.currentText()
+        repl_mode = self._replacement_mode()
         repl_text = self.cb_replace.currentText()
         
         # Prepare Repl Func
         import html
         repl_func = None
 
-        if "Python Lambda" in repl_mode:
+        if repl_mode == self.MODE_PYTHON:
             try:
                 user_lambda = eval(f"lambda match: {repl_text}")
                 repl_func = lambda m: str(user_lambda(m))
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Lambda Error: {e}")
                 return
-        elif "Regex Group" in repl_mode:
+        elif repl_mode == self.MODE_REGEX_GROUP:
             repl_func = lambda m: m.expand(repl_text)
-        elif "Translate" in repl_mode:
+        elif repl_mode == self.MODE_TRANSLATE:
              src = self.cb_src_chars.currentText()
              tgt = self.cb_replace.currentText()
              try:
@@ -723,7 +830,9 @@ class FindReplaceDialog(QDialog):
         if is_global or (len(page_nums) > 0 and str(page_nums[0]) == self.mainwindow.spin_page.text()):
              self.mainwindow.force_ui_reload()
 
-        self.status_label.setText(f"Replaced {count} occurrences.")
+        self.status_label.setText(
+            self._text("replaced_count").format(count=count)
+        )
 
     def on_count_page(self):
         self._count_matches(is_global=False)
@@ -737,7 +846,9 @@ class FindReplaceDialog(QDialog):
         if not regex: return
         
         count = 0
-        scope_str = "Current Page" if not is_global else "Global Project"
+        scope_str = self._text(
+            "scope_current" if not is_global else "scope_global"
+        )
         
         if is_global:
             target_dict = self.mainwindow.pages_left if self.rb_left.isChecked() else self.mainwindow.pages_right_text
@@ -750,28 +861,30 @@ class FindReplaceDialog(QDialog):
             try: count = len(list(regex.finditer(text)))
             except: count = 0
             
-        self.status_label.setText(f"Count ({scope_str}): {count} matches.")
+        self.status_label.setText(
+            self._text("count_result").format(scope=scope_str, count=count)
+        )
         
     def init_tab_batch(self):
         layout = QVBoxLayout(self.tab_batch)
         
         # Template Selection
         h = QHBoxLayout()
-        h.addWidget(QLabel("Template:"))
+        h.addWidget(QLabel(self._text("template")))
         self.combo_template = QComboBox()
         
         h.addWidget(self.combo_template, 1)
         layout.addLayout(h)
         
         # Tools
-        bg_tools = QGroupBox("Template Management")
+        bg_tools = QGroupBox(self._text("template_management"))
         l_tools = QHBoxLayout(bg_tools)
         
-        btn_new = QPushButton("New")
+        btn_new = QPushButton(self._text("new"))
         btn_new.clicked.connect(self.on_template_new)
-        btn_edit = QPushButton("Edit")
+        btn_edit = QPushButton(self._text("edit"))
         btn_edit.clicked.connect(self.on_template_edit)
-        btn_del = QPushButton("Delete")
+        btn_del = QPushButton(self._text("delete"))
         btn_del.clicked.connect(self.on_template_delete)
         
         l_tools.addWidget(btn_new)
@@ -780,12 +893,12 @@ class FindReplaceDialog(QDialog):
         layout.addWidget(bg_tools)
         
         # Actions
-        bg_run = QGroupBox("Execution")
+        bg_run = QGroupBox(self._text("execution"))
         l_run = QVBoxLayout(bg_run)
         
-        btn_run_page = QPushButton("Run Batch (Current Page)")
+        btn_run_page = QPushButton(self._text("run_batch_page"))
         btn_run_page.clicked.connect(self.on_batch_run_page)
-        btn_run_global = QPushButton("Run Batch (All Pages)")
+        btn_run_global = QPushButton(self._text("run_batch_global"))
         btn_run_global.clicked.connect(self.on_batch_run_global)
         
         l_run.addWidget(btn_run_page)
@@ -799,11 +912,11 @@ class FindReplaceDialog(QDialog):
         layout = QVBoxLayout(self.tab_diff)
         
         # 1. Opcode Selection
-        grp_op = QGroupBox("Select Changes to Apply (Opcodes)")
+        grp_op = QGroupBox(self._text("diff_changes"))
         l_op = QHBoxLayout(grp_op)
-        self.chk_diff_insert = QCheckBox("Insert (Added text)")
-        self.chk_diff_delete = QCheckBox("Delete (Removed text)")
-        self.chk_diff_replace = QCheckBox("Replace (Modified text)")
+        self.chk_diff_insert = QCheckBox(self._text("diff_insert"))
+        self.chk_diff_delete = QCheckBox(self._text("diff_delete"))
+        self.chk_diff_replace = QCheckBox(self._text("diff_replace"))
         self.chk_diff_insert.setChecked(True)
         self.chk_diff_delete.setChecked(True)
         self.chk_diff_replace.setChecked(True)
@@ -814,52 +927,52 @@ class FindReplaceDialog(QDialog):
         layout.addWidget(grp_op)
         
         # 2. Content Filters
-        grp_filter = QGroupBox("Content Filter (Regex)")
+        grp_filter = QGroupBox(self._text("content_filter"))
         form = QFormLayout(grp_filter)
         
         # Original Text Filter (For Delete & Replace)
         self.txt_diff_filter_old = QLineEdit()
-        self.txt_diff_filter_old.setPlaceholderText("Regex to match Original Text (Empty = All)")
-        form.addRow("Original Match:", self.txt_diff_filter_old)
+        self.txt_diff_filter_old.setPlaceholderText(self._text("original_placeholder"))
+        form.addRow(self._text("original_match"), self.txt_diff_filter_old)
         
         # New Text Filter (For Insert & Replace)
         self.txt_diff_filter_new = QLineEdit()
-        self.txt_diff_filter_new.setPlaceholderText("Regex to match New Text (Empty = All)")
-        form.addRow("New Text Match:", self.txt_diff_filter_new)
+        self.txt_diff_filter_new.setPlaceholderText(self._text("new_placeholder"))
+        form.addRow(self._text("new_match"), self.txt_diff_filter_new)
         
         # Scope Text Filter
         self.txt_diff_scope_regex = QLineEdit()
         self.txt_diff_scope_regex.setPlaceholderText(r"Regex scope (e.g. \*\*.*?\*\*)")
-        form.addRow("Scope Match:", self.txt_diff_scope_regex)
+        form.addRow(self._text("scope_match"), self.txt_diff_scope_regex)
 
         scope_mode_widget = QWidget()
         scope_mode_layout = QHBoxLayout(scope_mode_widget)
         scope_mode_layout.setContentsMargins(0, 0, 0, 0)
-        self.rb_diff_scope_include = QRadioButton("仅在正则匹配范围内")
-        self.rb_diff_scope_exclude = QRadioButton("仅在正则匹配范围外")
+        self.rb_diff_scope_include = QRadioButton(self._text("scope_include"))
+        self.rb_diff_scope_exclude = QRadioButton(self._text("scope_exclude"))
         self.rb_diff_scope_include.setChecked(True)
         scope_mode_layout.addWidget(self.rb_diff_scope_include)
         scope_mode_layout.addWidget(self.rb_diff_scope_exclude)
         scope_mode_layout.addStretch()
-        scope_mode_widget.setToolTip("选择差异必须位于正则匹配范围内，或排除匹配范围内的差异")
-        form.addRow("Scope Mode:", scope_mode_widget)
+        scope_mode_widget.setToolTip(self._text("scope_mode_tooltip"))
+        form.addRow(self._text("scope_mode"), scope_mode_widget)
         
         layout.addWidget(grp_filter)
         
         # 2.5 Custom Replace Format
-        grp_fmt = QGroupBox("Custom Replace Format")
+        grp_fmt = QGroupBox(self._text("custom_replace_format"))
         l_fmt = QFormLayout(grp_fmt)
-        self.chk_custom_replace = QCheckBox("Enable Custom Format")
+        self.chk_custom_replace = QCheckBox(self._text("enable_custom_format"))
         self.txt_custom_replace = QLineEdit()
         self.txt_custom_replace.setPlaceholderText(r"e.g. \1[\2] or \1.1\2.2 (\\ = backslash)")
         l_fmt.addRow(self.chk_custom_replace)
-        l_fmt.addRow("Format:", self.txt_custom_replace)
+        l_fmt.addRow(self._text("format"), self.txt_custom_replace)
         layout.addWidget(grp_fmt)
         
         # 3. Actions
         h_btn = QHBoxLayout()
-        btn_diff_page = QPushButton("Review Diff (Current Page)")
-        btn_diff_global = QPushButton("Review Diff (Global)")
+        btn_diff_page = QPushButton(self._text("review_diff_page"))
+        btn_diff_global = QPushButton(self._text("review_diff_global"))
         
         btn_diff_page.clicked.connect(lambda: self.on_review_diff(False))
         btn_diff_global.clicked.connect(lambda: self.on_review_diff(True))
@@ -900,8 +1013,8 @@ class FindReplaceDialog(QDialog):
         curr = self.combo_template.currentText()
         if not curr: return
         
-        ret = QMessageBox.warning(self, "Delete Template", 
-            f"Are you sure you want to delete template '{curr}'?",
+        ret = QMessageBox.warning(self, self._text("delete_template_title"),
+            self._text("delete_template_confirm").format(name=curr),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
             
         if ret == QMessageBox.StandardButton.Yes:
@@ -913,8 +1026,8 @@ class FindReplaceDialog(QDialog):
         
     def on_batch_run_global(self):
          # Confirm
-        ret = QMessageBox.warning(self, "Global Batch", 
-            "This will run multiple replacement rules on ALL pages. Ensure your template is correct.\nContinue?",
+        ret = QMessageBox.warning(self, self._text("global_batch_title"),
+            self._text("global_batch_confirm"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if ret == QMessageBox.StandardButton.No: return
         
@@ -924,7 +1037,9 @@ class FindReplaceDialog(QDialog):
         name = self.combo_template.currentText()
         rules = self.template_manager.get_rules(name)
         if not rules:
-             QMessageBox.warning(self, "Error", "No rules in template.")
+             QMessageBox.warning(
+                 self, self._text("error_title"), self._text("no_template_rules")
+             )
              return
              
         target_dict = None
@@ -953,7 +1068,8 @@ class FindReplaceDialog(QDialog):
                 pat = r['find']
                 r_text = r['replace']
                 
-                if "Translate" in r_mode:
+                rule_mode = self._mode_id_from_text(r_mode)
+                if rule_mode == self.MODE_TRANSLATE:
                     # Translate Mode: Source=Source Chars, Replace=Target, Find=Filter
                     src = r.get('source', '')
                     # If source missing (old rules), maybe fallback to 'find'?
@@ -1002,10 +1118,10 @@ class FindReplaceDialog(QDialog):
                         else:
                              item['regex'] = re.compile(re.escape(s_pat))
                     
-                    if "Python Lambda" in r_mode:
+                    if rule_mode == self.MODE_PYTHON:
                          user_l = eval(f"lambda match: {r_text}")
                          item['func'] = lambda m, ul=user_l: str(ul(m))
-                    elif "Regex Group" in r_mode:
+                    elif rule_mode == self.MODE_REGEX_GROUP:
                          item['func'] = lambda m, rt=r_text: m.expand(rt)
                     else:
                          # Normal
@@ -1014,7 +1130,13 @@ class FindReplaceDialog(QDialog):
                      
                 compiled_rules.append(item)
             except Exception as e:
-                QMessageBox.critical(self, "Error", f"Error compiling rule '{r['find']}': {e}")
+                QMessageBox.critical(
+                    self,
+                    self._text("error_title"),
+                    self._text("compile_rule_error").format(
+                        rule=r["find"], error=e
+                    ),
+                )
                 return
 
         count_total = 0
@@ -1027,7 +1149,9 @@ class FindReplaceDialog(QDialog):
                     pages.append(current_page)
             except (TypeError, ValueError):
                 pass
-            self.mainwindow.push_global_undo(f"Batch: {name}")
+            self.mainwindow.push_global_undo(
+                f'{self._text("history_batch")}: {name}'
+            )
         
         if not is_global:
             # Local Page: Apply sequentially to editor text
@@ -1091,7 +1215,9 @@ class FindReplaceDialog(QDialog):
 
             self.mainwindow.finalize_global_action(changed=count_total > 0)
             
-        self.status_label.setText(f"Batch completed. {count_total} replacements.")
+        self.status_label.setText(
+            self._text("batch_completed").format(count=count_total)
+        )
         self.record_replace_execution(
             count_total,
             "template_global" if is_global else "template_current",
@@ -1115,8 +1241,8 @@ class FindReplaceDialog(QDialog):
     def on_replace_all_global(self):
         self.save_search_history()
         # Confirm
-        ret = QMessageBox.warning(self, "Global Replace", 
-            "This will replace text in ALL pages. You can undo this action later, but manual edits might be lost if you undo.\nContinue?",
+        ret = QMessageBox.warning(self, self._text("global_replace_title"),
+            self._text("global_replace_confirm"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if ret == QMessageBox.StandardButton.No: return
         
@@ -1143,7 +1269,7 @@ class FindReplaceDialog(QDialog):
 
         target_is_left = self.rb_left.isChecked()
         repl_text = self.cb_replace.currentText()
-        repl_mode = self.combo_repl_mode.currentText()
+        repl_mode = self._replacement_mode()
         
         page_nums = list(page_nums)
 
@@ -1157,25 +1283,31 @@ class FindReplaceDialog(QDialog):
                     page_nums.append(current_page)
             except (TypeError, ValueError):
                 current_page = None
-            self.mainwindow.push_global_undo("Replace All")
+            self.mainwindow.push_global_undo(
+                self._text("history_replace_all")
+            )
         else:
             current_page = None
 
         repl_func = None
         # Determine replacement string/func
-        repl_mode = self.combo_repl_mode.currentText()
+        repl_mode = self._replacement_mode()
         
-        if "Python Lambda" in repl_mode:
+        if repl_mode == self.MODE_PYTHON:
             try:
                 # Security risk accepted by user
                 user_lambda = eval(f"lambda match: {repl_text}")
                 repl_func = lambda m: str(user_lambda(m))
             except Exception as e:
-                 QMessageBox.critical(self, "Error", f"Invalid Python Code: {e}")
+                 QMessageBox.critical(
+                     self,
+                     self._text("error_title"),
+                     self._text("python_error_message").format(error=e),
+                 )
                  return
-        elif "Regex Group" in repl_mode:
+        elif repl_mode == self.MODE_REGEX_GROUP:
             repl_func = lambda m: m.expand(repl_text)
-        elif "Translate" in repl_mode:
+        elif repl_mode == self.MODE_TRANSLATE:
              src = self.cb_src_chars.currentText()
              tgt = self.cb_replace.currentText()
              try:
@@ -1208,22 +1340,12 @@ class FindReplaceDialog(QDialog):
             text = editor.toPlainText()
             matches = list(regex.finditer(text))
             if not matches:
-                self.status_label.setText("No matches found.")
+                self.status_label.setText(self._text("no_matches"))
                 return
             
-            cursor = editor.textCursor()
-            cursor.beginEditBlock()
-            # Reverse apply
-            for m in reversed(matches):
-                start, end = m.span()
-                try:
-                    new_s = repl_func(m)
-                    cursor.setPosition(start)
-                    cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-                    cursor.insertText(new_s)
-                    count += 1
-                except: pass
-            cursor.endEditBlock()
+            count += _replace_editor_matches(
+                editor, text, matches, repl_func
+            )
             
         else:
             # Global: keep the current page in the QTextDocument so Ctrl+Z's
@@ -1253,25 +1375,17 @@ class FindReplaceDialog(QDialog):
                 text = editor.toPlainText()
                 matches = list(regex.finditer(text))
                 if matches:
-                    cursor = editor.textCursor()
-                    cursor.beginEditBlock()
-                    for match in reversed(matches):
-                        try:
-                            replacement = repl_func(match)
-                            start, end = match.span()
-                            cursor.setPosition(start)
-                            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-                            cursor.insertText(replacement)
-                            count += 1
-                        except Exception:
-                            pass
-                    cursor.endEditBlock()
+                    count += _replace_editor_matches(
+                        editor, text, matches, repl_func
+                    )
                     target_dict[current_page] = editor.toPlainText()
                     self.mainwindow.mark_page_dirty(current_page, target_is_left)
 
             self.mainwindow.finalize_global_action(changed=count > 0)
 
-        self.status_label.setText(f"Replaced {count} occurrences.")
+        self.status_label.setText(
+            self._text("replaced_count").format(count=count)
+        )
         self.record_replace_execution(
             count,
             "global" if is_global else "current",
@@ -1297,7 +1411,11 @@ class FindReplaceDialog(QDialog):
                 count_global += len(list(regex.finditer(txt)))
             except: pass
             
-        self.status_label.setText(f"Matches: {count_page} (Current Page) / {count_global} (Global Project)")
+        self.status_label.setText(
+            self._text("matches_summary").format(
+                page=count_page, global_count=count_global
+            )
+        )
 
     def on_find_all_page(self):
         self.on_review(is_global=False, find_only=True)
@@ -1354,7 +1472,7 @@ class FindReplaceDialog(QDialog):
         else:
             pages = [self.mainwindow.spin_page.text()]
             
-        self.status_label.setText("Generating review...")
+        self.status_label.setText(self._text("generating_review"))
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         
         try:
@@ -1373,11 +1491,12 @@ class FindReplaceDialog(QDialog):
                 self._generate_review_items_for_page(p_num, text, regex, is_find_only=find_only)
                 
             # Set Model
-            self.model = ReviewTableModel(self.current_review_items)
+            self.model = ReviewTableModel(
+                self.current_review_items, self._review_headers()
+            )
             self.review_table.setModel(self.model)
             # Resize
             self.review_table.resizeColumnsToContents()
-            self.review_table.resizeRowsToContents()
             self.review_table.horizontalHeader().setStretchLastSection(True)
             # Set Col 0 width fix
             self.review_table.setColumnWidth(0, 30)
@@ -1387,43 +1506,46 @@ class FindReplaceDialog(QDialog):
             QApplication.restoreOverrideCursor()
             
         if not self.current_review_items:
-            self.status_label.setText("No matches found.")
+            self.status_label.setText(self._text("no_matches"))
             return
 
         # 3. Show Review UI
         self.tabs.setVisible(False)
         self.scope_group.setVisible(False)
         self.review_group.setVisible(True)
-        self.status_label.setText(f"Found {len(self.current_review_items)} {'matches' if find_only else 'replacements'}.")
+        result_key = "found_matches" if find_only else "found_replacements"
+        self.status_label.setText(
+            self._text(result_key).format(count=len(self.current_review_items))
+        )
         
         # Adjust UI for Find vs Replace
         if find_only:
             self.review_table.setColumnHidden(0, True) # Hide Checkboxes
             self.review_top_widget.setVisible(False)   # Hide Top Selection Buttons
             self.btn_rev_apply.setVisible(False)       # Hide Apply Button
-            self.btn_rev_cancel.setText("Back")        # Change Cancel to Back
+            self.btn_rev_cancel.setText(self._text("back"))
         else:
             self.review_table.setColumnHidden(0, False)
             self.review_top_widget.setVisible(True)
             self.btn_rev_apply.setVisible(True)
-            self.btn_rev_cancel.setText("Cancel Review")
+            self.btn_rev_cancel.setText(self._text("cancel_review"))
 
     def _generate_review_items_for_page(self, page_num, text, regex, is_find_only=False):
         import html
         
         repl_func = None
         if not is_find_only:
-            repl_mode = self.combo_repl_mode.currentText()
+            repl_mode = self._replacement_mode()
             repl_text = self.cb_replace.currentText()
 
-            if "Python Lambda" in repl_mode:
+            if repl_mode == self.MODE_PYTHON:
                 try:
                     user_lambda = eval(f"lambda match: {repl_text}")
                     repl_func = lambda m: str(user_lambda(m))
                 except: return
-            elif "Regex Group" in repl_mode:
+            elif repl_mode == self.MODE_REGEX_GROUP:
                 repl_func = lambda m: m.expand(repl_text)
-            elif "Translate" in repl_mode:
+            elif repl_mode == self.MODE_TRANSLATE:
                  src = self.cb_src_chars.currentText()
                  tgt = self.cb_replace.currentText()
                  try:
@@ -1497,7 +1619,7 @@ class FindReplaceDialog(QDialog):
         self.review_group.setVisible(False)
         self.tabs.setVisible(True)
         self.scope_group.setVisible(True)
-        self.status_label.setText("Review cancelled.")
+        self.status_label.setText(self._text("review_cancelled"))
         self.review_table.setModel(None) # Clear memory
         
     def apply_review_selection(self):
@@ -1511,7 +1633,9 @@ class FindReplaceDialog(QDialog):
         self.mainwindow.save_current_page_data()
         
         if self.review_is_global:
-            self.mainwindow.push_global_undo("Review Apply")
+            self.mainwindow.push_global_undo(
+                self._text("history_review_apply")
+            )
             
         from collections import defaultdict
         by_page = defaultdict(list)
@@ -1564,7 +1688,9 @@ class FindReplaceDialog(QDialog):
             self.mainwindow.finalize_global_action(changed=count > 0)
             
         self.close_review()
-        self.status_label.setText(f"Applied {count} changes.")
+        self.status_label.setText(
+            self._text("applied_count").format(count=count)
+        )
         self.record_replace_execution(
             count,
             "review_global" if self.review_is_global else "review_current",
@@ -1572,10 +1698,10 @@ class FindReplaceDialog(QDialog):
         
     def _compile_regex_from_ui(self):
         pattern = self.cb_find.currentText()
-        repl_mode = self.combo_repl_mode.currentText()
+        repl_mode = self._replacement_mode()
         
         # Translate Mode Special Case
-        if "Translate" in repl_mode:
+        if repl_mode == self.MODE_TRANSLATE:
              if not pattern:
                  # If no filter pattern, match ANY of the source chars
                  src = self.cb_src_chars.currentText()
@@ -1618,7 +1744,11 @@ class FindReplaceDialog(QDialog):
              if pat_new: regex_new = re.compile(pat_new)
              if pat_scope: regex_scope = re.compile(pat_scope)
         except Exception as e:
-             QMessageBox.critical(self, "Regex Error", str(e))
+             QMessageBox.critical(
+                 self,
+                 self._text("regex_error_title"),
+                 str(e),
+             )
              return
 
         # 2. Determine target side
@@ -1684,16 +1814,23 @@ class FindReplaceDialog(QDialog):
         self.progress_dialog.close()
         
         if msg != "Done" and msg != "Cancelled": 
-             if msg: QMessageBox.warning(self, "Diff Info", msg)
+             if msg:
+                 QMessageBox.warning(
+                     self, self._text("diff_info_title"), msg
+                 )
         
         self.current_review_items = items
         cache_note = f"（复用缓存 {cache_hits} 页）" if cache_hits else ""
         
         if not items:
-            self.status_label.setText(f"No diff items found.{cache_note}")
+            self.status_label.setText(
+                self._text("no_diff_items").format(cache=cache_note)
+            )
             return
 
-        self.model = ReviewTableModel(self.current_review_items)
+        self.model = ReviewTableModel(
+            self.current_review_items, self._review_headers()
+        )
         self.review_table.setModel(self.model)
         
         self.tabs.setVisible(False)
@@ -1702,10 +1839,9 @@ class FindReplaceDialog(QDialog):
         self.review_table.setColumnHidden(0, False)
         self.review_top_widget.setVisible(True)
         self.btn_rev_apply.setVisible(True)
-        self.btn_rev_cancel.setText("Cancel Review")
+        self.btn_rev_cancel.setText(self._text("cancel_review"))
         self.review_table.setColumnWidth(0, 30)
         self.review_table.setColumnWidth(4, 400)
-        self.review_table.resizeRowsToContents()
         self.status_label.setText(
             f"Found {len(self.current_review_items)} diff items.{cache_note}"
         )
@@ -1741,7 +1877,6 @@ class FindReplaceDialog(QDialog):
                 editor = self.mainwindow.edit_left if target_is_left else self.mainwindow.edit_right
                 if not editor: return
 
-                cursor = editor.textCursor()
                 text = editor.toPlainText()
                 expected_start, expected_end = span
                 start = max(0, min(int(expected_start), len(text)))
@@ -1758,18 +1893,9 @@ class FindReplaceDialog(QDialog):
                         self._set_review_location_status("定位失败：当前页面已找不到 Review 中的原文。")
                         return
 
-                start_qt = to_qt_pos(text, start)
-                end_qt = to_qt_pos(text, end)
                 try:
-                    cursor.setPosition(start_qt)
-                    cursor.setPosition(end_qt, QTextCursor.MoveMode.KeepAnchor)
-                    editor.setTextCursor(cursor)
-                    editor.ensureCursorVisible()
-                    editor.centerCursor()
-                    editor.setFocus()
-                    editor.highlight_line_at_index(start_qt)
-                    self.mainwindow.request_highlight_other(editor, start_qt)
-                    self.mainwindow.check_auto_scroll_bbox(editor, start_qt)
+                    side = "left" if target_is_left else "right"
+                    self.mainwindow.reveal_source_span(side, start, end)
                     self._set_review_location_status(
                         f"已定位：第 {page_num} 页，第 {item.get('line', '')} 行"
                     )
@@ -1788,7 +1914,7 @@ class FindReplaceDialog(QDialog):
         self.scope_group.setVisible(True)
         self.current_review_items = []
         self.review_table.setModel(None)
-        self.status_label.setText("Review reset due to project switch.")
+        self.status_label.setText(self._text("review_reset"))
 
     def get_target_editor(self):
         if self.rb_left.isChecked():
@@ -1824,7 +1950,7 @@ class FindReplaceDialog(QDialog):
         
         text = editor.toPlainText()
         cursor = editor.textCursor()
-        start_pos = cursor.position()
+        start_pos = to_py_pos(text, cursor.position())
              
         try:
              # Search from current position
@@ -1856,22 +1982,20 @@ class FindReplaceDialog(QDialog):
                  match = regex.search(text, 0)
              
              if match:
-                 # Select it
-                 new_cursor = editor.textCursor()
-                 new_cursor.setPosition(match.start())
-                 # Keep anchor? No, set selection.
-                 new_cursor.setPosition(match.end(), QTextCursor.MoveMode.KeepAnchor)
-                 editor.setTextCursor(new_cursor)
-                 found = True
-                 editor.centerCursor()
+                 side = "left" if self.rb_left.isChecked() else "right"
+                 found = self.mainwindow.reveal_source_span(
+                     side, match.start(), match.end()
+                 )
         except Exception as e:
-             self.status_label.setText(f"Regex Error: {e}")
+             self.status_label.setText(
+                 self._text("regex_error_message").format(error=e)
+             )
              return
                  
         if found:
-            self.status_label.setText("Found.")
+            self.status_label.setText(self._text("found"))
         else:
-            self.status_label.setText("Not found.")
+            self.status_label.setText(self._text("not_found"))
 
     def on_replace(self):
         self.save_search_history()
@@ -1902,21 +2026,25 @@ class FindReplaceDialog(QDialog):
                 match = re.fullmatch(pattern, selected_text, flags)
                 
                 if match:
-                    repl_mode = self.combo_repl_mode.currentText()
-                    if "Python Lambda" in repl_mode:
+                    repl_mode = self._replacement_mode()
+                    if repl_mode == self.MODE_PYTHON:
                         # Dangerous!
                         try:
                             # Context: match
                             func = eval(f"lambda match: {repl_text}")
                             new_text = str(func(match))
                         except Exception as e:
-                            self.status_label.setText(f"Python Error: {str(e)}")
+                            self.status_label.setText(
+                                self._text("python_error_message").format(error=e)
+                            )
                             return
-                    elif "Regex Group" in repl_mode:
+                    elif repl_mode == self.MODE_REGEX_GROUP:
                         # Use re.sub logic
                         new_text = match.expand(repl_text)
             except Exception as e:
-                self.status_label.setText(f"Replace Error: {e}")
+                self.status_label.setText(
+                    self._text("replace_error_message").format(error=e)
+                )
                 return
 
         # Normal/Extended Replace
@@ -1924,7 +2052,7 @@ class FindReplaceDialog(QDialog):
              new_text = new_text.replace('\\n', '\n').replace('\\t', '\t')
 
         cursor.insertText(new_text)
-        self.status_label.setText("Replaced.")
+        self.status_label.setText(self._text("replaced"))
         self.record_replace_execution(1, "selection")
         
         # Find next

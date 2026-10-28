@@ -13,7 +13,8 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QDialog, QListWidget, QStackedWidget, QRadioButton, QDialogButtonBox,
                              QToolButton, QMenu, QSizePolicy)
 from PyQt6.QtGui import (QTextCursor, QColor, QSyntaxHighlighter, QTextCharFormat, QTextFormat,
-                         QAction, QPixmap, QImage, QPainter, QPen, QFont, QTextOption)
+                         QAction, QPixmap, QImage, QPainter, QPen, QFont, QTextOption,
+                         QKeySequence)
 from PyQt6.QtWidgets import QProgressBar
 from PyQt6.QtCore import (
     Qt, QEvent, QSignalBlocker, pyqtSignal, QTimer, QThread, pyqtSlot, QSize, QRect,
@@ -43,17 +44,31 @@ from tools.workspace_views import (
 )
 from tools.image_review.models import ReviewMode
 from tools.image_review.view import ImageReviewWorkspace
+from tools.image_hit_testing import select_ocr_bbox_target
 from tools.report_review_tools import ReportReviewDialog
 from tools.revision_view import RevisionViewWidget
+from tools.furigana_view import FuriganaView
+from tools.furigana_document import apply_review_source
 from tools.markup_support import (
     MarkupPreviewEdit,
     apply_visible_text_edit,
+    build_markup_display_projection,
     build_markup_projection,
     map_projection_opcodes,
     projection_for_rendered_text,
 )
+from tools.markdown_editing import (
+    heading_level_at,
+    set_heading_level,
+    toggle_inline_marker,
+)
+from tools.table_conversion import (
+    TABLE_MODE_EXTENDED,
+    TABLE_MODE_PRESERVE,
+    TABLE_MODE_SIMPLE,
+)
 
-from find_replace import FindReplaceDialog
+from find_replace import FindReplaceDialog, ReplaceExecutionHistoryDialog
 from lang.i18n import text_from_config
 
 
@@ -143,6 +158,7 @@ DEFAULT_PROJECT_CONFIG = {
     "regex_group_right": 0,
     "headword_profiles": {},
     "use_pdf_render": False,
+    "table_conversion_mode": TABLE_MODE_PRESERVE,
 }
 
 # ==========================================
@@ -330,6 +346,11 @@ class ImageCanvas(QGraphicsView):
             self.sceneRect().width(),
             self.sceneRect().height(),
         )
+
+    def normalize_record_for_scene(self, record, coordinate_type=None):
+        return ImageCoordinateMapper.record_to_pixels(
+            record, self.sceneRect().width(), self.sceneRect().height(), coordinate_type,
+        )
         
     def draw_bboxes(self, ocr_data):
         pen = QPen(QColor(255, 0, 0, 200))
@@ -344,7 +365,7 @@ class ImageCanvas(QGraphicsView):
             
             if isinstance(item, dict) and 'bbox' in item:
                 bbox = item['bbox'] # [x1, y1, x2, y2]
-                scene_bbox = self.normalize_bbox_for_scene(bbox, item.get('bbox_coordinate_type'))
+                scene_bbox = self.normalize_record_for_scene(item)
                 if not scene_bbox:
                     continue
                 x, y, x2, y2 = scene_bbox
@@ -372,8 +393,8 @@ class ImageCanvas(QGraphicsView):
             if isinstance(item, dict):
                 priority = {'char': 0, 'word': 1, 'line': 2}
                 for sub in item.get('sub_items') or []:
-                    sub_bbox = self.normalize_bbox_for_scene(
-                        sub.get('bbox'),
+                    sub_bbox = self.normalize_record_for_scene(
+                        sub,
                         sub.get('bbox_coordinate_type') or item.get('bbox_coordinate_type'),
                     )
                     if not sub_bbox:
@@ -406,12 +427,11 @@ class ImageCanvas(QGraphicsView):
             return
         if (event.modifiers() & Qt.KeyboardModifier.ControlModifier) and (event.button() == Qt.MouseButton.LeftButton):
              scene_pos = self.mapToScene(event.pos())
-             matches = []
-             for priority, area, block_idx, local_offset, (x, y, w, h) in self.bbox_click_targets:
-                 if x <= scene_pos.x() <= x + w and y <= scene_pos.y() <= y + h:
-                     matches.append((priority, area, block_idx, local_offset))
-             if matches:
-                 _priority, _area, block_idx, local_offset = min(matches)
+             selected = select_ocr_bbox_target(
+                 self.bbox_click_targets, scene_pos.x(), scene_pos.y()
+             )
+             if selected is not None:
+                 block_idx, local_offset = selected
                  self.bbox_clicked.emit(block_idx, local_offset)
                  event.accept()
                  return
@@ -871,6 +891,7 @@ class MainWindow(QMainWindow):
         # self.config = DEFAULT_CONFIG.copy()
         # self.load_config()
         self.config_manager = ConfigManager()
+        apply_review_source(self.config_manager, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "SpecialOCR"))
         self.global_config = self.config_manager.get_global()
         self.project_config = self.config_manager.get_active_project()
         self.exporter = ExportManager(self)
@@ -883,6 +904,7 @@ class MainWindow(QMainWindow):
         self._is_loading = False
         self._is_program_scrolling = False # 防止滚动条死循环
         self._is_syncing_cursor = False    # 防止光标同步死循环
+        self._scroll_master = None
         
         # Compat: Map self.config to project_config for easy refactor, 
         # but manual access to global_config is needed for OCR.
@@ -909,6 +931,7 @@ class MainWindow(QMainWindow):
         self.global_history_index = -1
         self._pending_global_description = None
         self.global_history_dialog = None
+        self.replace_execution_history_dialog = None
         self.find_replace_dialog = None
         self.last_manual_edit_time = 0
         self.current_loaded_page = None # Track actual loaded page index
@@ -1321,6 +1344,7 @@ class MainWindow(QMainWindow):
         self.combo_workspace_view = QComboBox()
         self.combo_workspace_view.addItem("普通", "normal")
         self.combo_workspace_view.addItem("修订", "revision")
+        self.combo_workspace_view.addItem("Furigana 校对", "furigana")
         self.combo_workspace_view.addItem("词头", "headword")
         self.combo_workspace_view.addItem("图片校对", "image_review")
         self.combo_workspace_view.addItem("图文综合版", "slice_review")
@@ -1506,10 +1530,57 @@ class MainWindow(QMainWindow):
         markup_layout.addWidget(self.combo_markup_right)
         self.chk_ignore_markup = QCheckBox("比较时忽略标记")
         markup_layout.addWidget(self.chk_ignore_markup)
+        markup_layout.addWidget(QLabel("HTML表格:"))
+        self.combo_table_conversion = QComboBox()
+        self.combo_table_conversion.addItem("不转换", TABLE_MODE_PRESERVE)
+        self.combo_table_conversion.addItem("普通表格", TABLE_MODE_SIMPLE)
+        self.combo_table_conversion.addItem("扩展表格", TABLE_MODE_EXTENDED)
+        self.combo_table_conversion.setToolTip(
+            "选择渲染时是否将 HTML 表格转换为 Markdown 表格"
+        )
+        markup_layout.addWidget(self.combo_table_conversion)
         self.btn_markup_view = QPushButton("源码")
         self.btn_markup_view.setCheckable(True)
         self.btn_markup_view.setToolTip("切换源码/渲染视图")
         markup_layout.addWidget(self.btn_markup_view)
+        self.markdown_tools_widget = QWidget()
+        markdown_tools_layout = QHBoxLayout(self.markdown_tools_widget)
+        markdown_tools_layout.setContentsMargins(0, 0, 0, 0)
+        markdown_tools_layout.setSpacing(2)
+        self.btn_markdown_bold = QToolButton()
+        self.btn_markdown_bold.setText("B")
+        bold_font = self.btn_markdown_bold.font()
+        bold_font.setBold(True)
+        self.btn_markdown_bold.setFont(bold_font)
+        self.btn_markdown_bold.setToolTip("加粗/取消加粗")
+        self.btn_markdown_bold.setShortcut(QKeySequence("Ctrl+B"))
+        self.btn_markdown_bold.clicked.connect(
+            lambda: self.toggle_markdown_style("**", "加粗")
+        )
+        markdown_tools_layout.addWidget(self.btn_markdown_bold)
+        self.btn_markdown_italic = QToolButton()
+        self.btn_markdown_italic.setText("I")
+        italic_font = self.btn_markdown_italic.font()
+        italic_font.setItalic(True)
+        self.btn_markdown_italic.setFont(italic_font)
+        self.btn_markdown_italic.setToolTip("斜体/取消斜体")
+        self.btn_markdown_italic.setShortcut(QKeySequence("Ctrl+I"))
+        self.btn_markdown_italic.clicked.connect(
+            lambda: self.toggle_markdown_style("*", "斜体")
+        )
+        markdown_tools_layout.addWidget(self.btn_markdown_italic)
+        self.combo_markdown_heading = QComboBox()
+        self.combo_markdown_heading.setToolTip("设置当前行或所选行的标题级别")
+        self.combo_markdown_heading.addItem("正文", 0)
+        for heading_level in range(1, 7):
+            self.combo_markdown_heading.addItem(f"H{heading_level}", heading_level)
+        self.combo_markdown_heading.activated.connect(
+            lambda _index: self.apply_markdown_heading(
+                self.combo_markdown_heading.currentData()
+            )
+        )
+        markdown_tools_layout.addWidget(self.combo_markdown_heading)
+        markup_layout.addWidget(self.markdown_tools_widget)
         self.btn_regex_options = QPushButton("正则")
         self.btn_regex_options.setCheckable(True)
         self.btn_regex_options.setToolTip("显示或隐藏词头正则设置")
@@ -1528,6 +1599,13 @@ class MainWindow(QMainWindow):
             bool(self.project_config.get("ignore_markup_in_diff", False))
         )
         self.chk_ignore_markup.toggled.connect(self.on_markup_options_changed)
+        table_index = self.combo_table_conversion.findData(
+            self.project_config.get("table_conversion_mode", TABLE_MODE_PRESERVE)
+        )
+        self.combo_table_conversion.setCurrentIndex(max(0, table_index))
+        self.combo_table_conversion.currentIndexChanged.connect(
+            self.on_markup_options_changed
+        )
         self.btn_markup_view.setChecked(
             self.project_config.get("markup_view", "source") == "rendered"
         )
@@ -1628,6 +1706,28 @@ class MainWindow(QMainWindow):
         self.preview_right.cursorPositionChanged.connect(
             lambda: self.on_markup_preview_cursor("right")
         )
+        self.preview_left.patch_click_signal.connect(
+            lambda position, push: self.on_markup_patch_click(
+                "left", position, push
+            )
+        )
+        self.preview_right.patch_click_signal.connect(
+            lambda position, push: self.on_markup_patch_click(
+                "right", position, push
+            )
+        )
+        self.preview_left.undo_source_signal.connect(
+            lambda: self.undo_markup_source("left")
+        )
+        self.preview_right.undo_source_signal.connect(
+            lambda: self.undo_markup_source("right")
+        )
+        self.preview_left.redo_source_signal.connect(
+            lambda: self.redo_markup_source("left")
+        )
+        self.preview_right.redo_source_signal.connect(
+            lambda: self.redo_markup_source("right")
+        )
         
         # 绑定 Patch 信号
         self.edit_left.apply_patch_signal.connect(lambda r, t: self.apply_patch(self.edit_left, r, t))
@@ -1646,10 +1746,30 @@ class MainWindow(QMainWindow):
         self.preview_right.verticalScrollBar().valueChanged.connect(
             lambda _value: self.on_scroll(self.preview_right, self.preview_left)
         )
+        for scroll_editor, scroll_target in (
+            (self.edit_left, self.edit_right),
+            (self.edit_right, self.edit_left),
+            (self.preview_left, self.preview_right),
+            (self.preview_right, self.preview_left),
+        ):
+            scroll_editor.user_scroll_signal.connect(
+                lambda editor=scroll_editor: self.mark_user_scroll(editor)
+            )
+            scroll_editor.verticalScrollBar().sliderPressed.connect(
+                lambda editor=scroll_editor: self.mark_user_scroll(editor)
+            )
+            scroll_editor.verticalScrollBar().actionTriggered.connect(
+                lambda _action, editor=scroll_editor, target=scroll_target:
+                    self.on_user_scroll_action(editor, target)
+            )
         
         # 绑定光标移动 (高亮对齐 & 自动滚动)
         self.edit_left.cursorPositionChanged.connect(self.on_cursor_left)
         self.edit_right.cursorPositionChanged.connect(self.on_cursor_right)
+        self.edit_left.cursorPositionChanged.connect(self.update_markdown_edit_controls)
+        self.edit_right.cursorPositionChanged.connect(self.update_markdown_edit_controls)
+        self.preview_left.cursorPositionChanged.connect(self.update_markdown_edit_controls)
+        self.preview_right.cursorPositionChanged.connect(self.update_markdown_edit_controls)
         
         # 绑定缩放 (Ctrl+Wheel)
         self.edit_left.zoom_signal.connect(self.on_zoom_request)
@@ -1681,6 +1801,7 @@ class MainWindow(QMainWindow):
         self._markup_preview_projections = {}
         self._markup_source_projections = {}
         self.refresh_markup_views()
+        self.update_markdown_edit_controls()
 
         splitter.addWidget(right_container)
         splitter.setSizes([600, 1000]) # 初始比例
@@ -2037,6 +2158,10 @@ class MainWindow(QMainWindow):
         self.combo_source.blockSignals(False)
 
     def load_current_page(self):
+        furi = getattr(self, "furigana_view_widget", None)
+        if furi is not None and furi.isVisible() and not furi.may_leave():
+            self.spin_page.setText(str(furi.page_number or self.current_loaded_page))
+            return
         # Session-based dirty tracking: No prompts here.
         # Save previous page first
         self.save_current_page_data()
@@ -2126,6 +2251,8 @@ class MainWindow(QMainWindow):
                         'bbox': bbox,
                         'sub_items': sub_items,
                         'bbox_coordinate_type': bbox_coordinate_type,
+                        'bbox_geometry': item.get('bbox_geometry') if isinstance(item, dict) else None,
+                        'bbox_components': item.get('bbox_components') if isinstance(item, dict) else None,
                     })
                     current_idx += length
             
@@ -2182,6 +2309,8 @@ class MainWindow(QMainWindow):
             self._show_similarity_after_load = not getattr(self, "_suppress_next_load_similarity_status", False)
             self._suppress_next_load_similarity_status = False
             self.refresh_markup_views()
+            # Page navigation is already a discrete action; do not make it wait
+            # for the typing debounce used by editor textChanged events.
             self.run_diff_async()
             
             # Record last loaded source
@@ -2192,6 +2321,9 @@ class MainWindow(QMainWindow):
             headword_view = getattr(self, "headword_view_widget", None)
             if headword_view is not None:
                 headword_view.page_changed(page_num)
+            furi = getattr(self, "furigana_view_widget", None)
+            if furi is not None:
+                furi.on_page_loaded(page_num)
             for name in ("image_review_widget", "slice_review_widget"):
                 widget = getattr(self, name, None)
                 if widget is not None:
@@ -2327,6 +2459,12 @@ class MainWindow(QMainWindow):
             bool(self.project_config.get("ignore_markup_in_diff", False))
         )
         self.chk_ignore_markup.blockSignals(False)
+        self.combo_table_conversion.blockSignals(True)
+        table_index = self.combo_table_conversion.findData(
+            self.project_config.get("table_conversion_mode", TABLE_MODE_PRESERVE)
+        )
+        self.combo_table_conversion.setCurrentIndex(max(0, table_index))
+        self.combo_table_conversion.blockSignals(False)
         self.btn_markup_view.blockSignals(True)
         self.btn_markup_view.setChecked(
             self.project_config.get("markup_view", "source") == "rendered"
@@ -2334,10 +2472,184 @@ class MainWindow(QMainWindow):
         self.btn_markup_view.blockSignals(False)
         self.update_markup_view_button()
         self.refresh_markup_views()
+        self.update_markdown_edit_controls()
 
     def markup_mode(self, side):
         combo = self.combo_markup_left if side == "left" else self.combo_markup_right
         return combo.currentData() or "plain"
+
+    def _active_markdown_context(self):
+        active = getattr(self, "last_active_editor", None)
+        side = getattr(active, "side", None)
+        if side not in {"left", "right"}:
+            if self.markup_mode("left") == "markdown":
+                side = "left"
+            elif self.markup_mode("right") == "markdown":
+                side = "right"
+            else:
+                return None
+        if self.markup_mode(side) != "markdown":
+            return None
+
+        source_editor = self.edit_left if side == "left" else self.edit_right
+        if source_editor.isReadOnly():
+            return None
+        rendered = self.btn_markup_view.isChecked()
+        surface = (
+            self.preview_left if side == "left" else self.preview_right
+        ) if rendered else source_editor
+        cursor = surface.textCursor()
+        surface_text = surface.toPlainText()
+        selection_start = to_py_pos(surface_text, cursor.selectionStart())
+        selection_end = to_py_pos(surface_text, cursor.selectionEnd())
+        if rendered:
+            projection = getattr(self, "_markup_preview_projections", {}).get(side)
+            if projection is None:
+                return None
+            if selection_start == selection_end:
+                source_start = projection.map_position(selection_start)
+                source_end = source_start
+            else:
+                source_start = projection.map_range_start(selection_start)
+                source_end = projection.map_range_end(selection_end)
+        else:
+            source_start, source_end = selection_start, selection_end
+        return {
+            "side": side,
+            "source_editor": source_editor,
+            "surface": surface,
+            "rendered": rendered,
+            "source_start": source_start,
+            "source_end": source_end,
+            "surface_start": selection_start,
+            "surface_end": selection_end,
+        }
+
+    @staticmethod
+    def _replace_editor_text(editor, old_text, new_text, selection_start, selection_end):
+        if old_text == new_text:
+            return
+        prefix = 0
+        prefix_limit = min(len(old_text), len(new_text))
+        while prefix < prefix_limit and old_text[prefix] == new_text[prefix]:
+            prefix += 1
+        suffix = 0
+        suffix_limit = min(len(old_text) - prefix, len(new_text) - prefix)
+        while (
+            suffix < suffix_limit
+            and old_text[len(old_text) - suffix - 1]
+            == new_text[len(new_text) - suffix - 1]
+        ):
+            suffix += 1
+        old_end = len(old_text) - suffix
+        new_end = len(new_text) - suffix
+        cursor = editor.textCursor()
+        cursor.beginEditBlock()
+        cursor.setPosition(to_qt_pos(old_text, prefix))
+        cursor.setPosition(
+            to_qt_pos(old_text, old_end), QTextCursor.MoveMode.KeepAnchor
+        )
+        cursor.insertText(new_text[prefix:new_end])
+        cursor.endEditBlock()
+        updated_text = editor.toPlainText()
+        cursor.setPosition(to_qt_pos(updated_text, selection_start))
+        cursor.setPosition(
+            to_qt_pos(updated_text, selection_end), QTextCursor.MoveMode.KeepAnchor
+        )
+        editor.setTextCursor(cursor)
+
+    def toggle_markdown_style(self, marker, label):
+        context = self._active_markdown_context()
+        if context is None:
+            self.statusBar().showMessage("请先定位到可编辑的 Markdown 一侧", 4000)
+            return
+        if (
+            context["rendered"]
+            and context["source_start"] == context["source_end"]
+        ):
+            self.statusBar().showMessage(
+                f"渲染模式下请先选择要设置{label}的文字", 4000
+            )
+            return
+        source_editor = context["source_editor"]
+        old_text = source_editor.toPlainText()
+        new_text, new_start, new_end = toggle_inline_marker(
+            old_text,
+            context["source_start"],
+            context["source_end"],
+            marker,
+        )
+        self._replace_editor_text(
+            source_editor, old_text, new_text, new_start, new_end
+        )
+        if context["rendered"]:
+            preview = context["surface"]
+            preview_text = preview.toPlainText()
+            cursor = preview.textCursor()
+            cursor.setPosition(to_qt_pos(preview_text, context["surface_start"]))
+            cursor.setPosition(
+                to_qt_pos(preview_text, context["surface_end"]),
+                QTextCursor.MoveMode.KeepAnchor,
+            )
+            preview.setTextCursor(cursor)
+            preview.setFocus()
+        else:
+            source_editor.setFocus()
+        self.statusBar().showMessage(f"已更新 Markdown {label}", 3000)
+
+    def apply_markdown_heading(self, level):
+        context = self._active_markdown_context()
+        if context is None:
+            self.statusBar().showMessage("请先定位到可编辑的 Markdown 一侧", 4000)
+            return
+        source_editor = context["source_editor"]
+        old_text = source_editor.toPlainText()
+        new_text, new_start, new_end = set_heading_level(
+            old_text,
+            context["source_start"],
+            context["source_end"],
+            level,
+        )
+        self._replace_editor_text(
+            source_editor, old_text, new_text, new_start, new_end
+        )
+        if context["rendered"]:
+            preview = context["surface"]
+            preview_text = preview.toPlainText()
+            cursor = preview.textCursor()
+            cursor.setPosition(to_qt_pos(preview_text, context["surface_start"]))
+            cursor.setPosition(
+                to_qt_pos(preview_text, context["surface_end"]),
+                QTextCursor.MoveMode.KeepAnchor,
+            )
+            preview.setTextCursor(cursor)
+            preview.setFocus()
+        else:
+            source_editor.setFocus()
+        label = "正文" if int(level or 0) == 0 else f"H{int(level)}"
+        self.statusBar().showMessage(f"已设置 Markdown {label}", 3000)
+        self.update_markdown_edit_controls()
+
+    def update_markdown_edit_controls(self, *_args):
+        if not hasattr(self, "markdown_tools_widget"):
+            return
+        has_markdown = (
+            self.markup_mode("left") == "markdown"
+            or self.markup_mode("right") == "markdown"
+        )
+        self.markdown_tools_widget.setVisible(has_markdown)
+        context = self._active_markdown_context() if has_markdown else None
+        enabled = context is not None
+        self.btn_markdown_bold.setEnabled(enabled)
+        self.btn_markdown_italic.setEnabled(enabled)
+        self.combo_markdown_heading.setEnabled(enabled)
+        level = 0
+        if context is not None:
+            level = heading_level_at(
+                context["source_editor"].toPlainText(), context["source_start"]
+            )
+        index = self.combo_markdown_heading.findData(level)
+        self.combo_markdown_heading.setCurrentIndex(max(0, index))
 
     def update_markup_view_button(self):
         rendered = self.btn_markup_view.isChecked()
@@ -2347,10 +2659,14 @@ class MainWindow(QMainWindow):
         self.project_config["markup_mode_left"] = self.markup_mode("left")
         self.project_config["markup_mode_right"] = self.markup_mode("right")
         self.project_config["ignore_markup_in_diff"] = self.chk_ignore_markup.isChecked()
+        self.project_config["table_conversion_mode"] = (
+            self.combo_table_conversion.currentData() or TABLE_MODE_PRESERVE
+        )
         self.project_config["markup_view"] = "rendered" if self.btn_markup_view.isChecked() else "source"
         self.config_manager.save()
         self.update_markup_view_button()
         self.refresh_markup_views()
+        self.update_markdown_edit_controls()
         self.deferred_run_diff()
 
     def refresh_markup_views(self, side=None):
@@ -2366,8 +2682,28 @@ class MainWindow(QMainWindow):
     def _render_markup_side(self, side):
         source_editor = self.edit_left if side == "left" else self.edit_right
         preview = self.preview_left if side == "left" else self.preview_right
+        previous_plain_text = preview.toPlainText()
+        previous_cursor = preview.textCursor()
+        previous_start = to_py_pos(
+            previous_plain_text, previous_cursor.selectionStart()
+        )
+        previous_end = to_py_pos(
+            previous_plain_text, previous_cursor.selectionEnd()
+        )
+        vertical = preview.verticalScrollBar()
+        horizontal = preview.horizontalScrollBar()
+        vertical_ratio = (
+            vertical.value() / vertical.maximum() if vertical.maximum() > 0 else 0.0
+        )
+        horizontal_ratio = (
+            horizontal.value() / horizontal.maximum() if horizontal.maximum() > 0 else 0.0
+        )
         source = source_editor.toPlainText()
-        projection = build_markup_projection(source, self.markup_mode(side))
+        projection = build_markup_display_projection(
+            source,
+            self.markup_mode(side),
+            self.combo_table_conversion.currentData() or TABLE_MODE_PRESERVE,
+        )
         self._markup_source_projections[side] = projection
         self._updating_markup_preview = True
         preview.blockSignals(True)
@@ -2386,12 +2722,29 @@ class MainWindow(QMainWindow):
             )
         else:
             preview.document().setBaseUrl(QUrl())
+        preview.reset_extra_selections()
         preview.setHtml(projection.rendered_html)
+        rendered_text = preview.toPlainText()
+        restored_cursor = preview.textCursor()
+        restored_cursor.setPosition(
+            to_qt_pos(rendered_text, min(previous_start, len(rendered_text)))
+        )
+        restored_cursor.setPosition(
+            to_qt_pos(rendered_text, min(previous_end, len(rendered_text))),
+            QTextCursor.MoveMode.KeepAnchor,
+        )
+        preview.setTextCursor(restored_cursor)
         preview.document().setModified(False)
         preview.blockSignals(False)
         self._updating_markup_preview = False
         self._markup_preview_projections[side] = projection_for_rendered_text(
             projection, preview.toPlainText()
+        )
+        self._restore_editor_scroll(preview, vertical_ratio, horizontal_ratio)
+        QTimer.singleShot(
+            0,
+            lambda editor=preview, vr=vertical_ratio, hr=horizontal_ratio:
+                self._restore_editor_scroll(editor, vr, hr),
         )
         if projection.errors:
             self.statusBar().showMessage(
@@ -2437,21 +2790,164 @@ class MainWindow(QMainWindow):
         )
 
     def on_markup_preview_cursor(self, side):
-        if self._updating_markup_preview:
+        if self._updating_markup_preview or self._is_syncing_cursor:
             return
+        self._is_syncing_cursor = True
+        try:
+            preview = self.preview_left if side == "left" else self.preview_right
+            source_editor = self.edit_left if side == "left" else self.edit_right
+            projection = self._markup_preview_projections.get(side)
+            if projection is None:
+                return
+            rendered_py = to_py_pos(
+                preview.toPlainText(), preview.textCursor().position()
+            )
+            preview.highlight_line_at_index(preview.textCursor().position())
+            source_py = projection.map_position(rendered_py)
+            source_qt = to_qt_pos(source_editor.toPlainText(), source_py)
+            source_editor.highlight_line_at_index(source_qt)
+            self.request_highlight_other(source_editor, source_qt)
+            target_side = "right" if side == "left" else "left"
+            target_preview = (
+                self.preview_right if side == "left" else self.preview_left
+            )
+            mapped_source = map_diff_index(
+                getattr(self, "current_diff_opcodes", ()) or (),
+                source_py,
+                source_is_left=side == "left",
+            )
+            target_rendered = self._source_to_rendered_position(
+                target_side, mapped_source
+            )
+            if target_rendered is None:
+                target_preview.clear_location_highlight()
+            else:
+                target_qt = to_qt_pos(
+                    target_preview.toPlainText(), target_rendered
+                )
+                target_preview.highlight_line_at_index(target_qt)
+                self._ensure_editor_position_visible(target_preview, target_qt)
+            self.check_auto_scroll_bbox(source_editor, source_qt)
+        finally:
+            self._is_syncing_cursor = False
+
+    def _source_to_rendered_position(self, side, source_position):
+        if source_position is None or source_position < 0:
+            return None
+        projection = self._markup_preview_projections.get(side)
+        if projection is None or not projection.visible_to_source:
+            return None
+        return projection.map_source_position(source_position)
+
+    def reveal_source_span(self, side, start, end=None):
+        """Select a source range and reveal it on the active source/render surface."""
+        if side not in {"left", "right"}:
+            return False
+        source_editor = self.edit_left if side == "left" else self.edit_right
+        source_text = source_editor.toPlainText()
+        start = max(0, min(int(start), len(source_text)))
+        end = start if end is None else max(start, min(int(end), len(source_text)))
+        start_qt = to_qt_pos(source_text, start)
+        end_qt = to_qt_pos(source_text, end)
+
+        source_blocker = QSignalBlocker(source_editor)
+        source_cursor = source_editor.textCursor()
+        source_cursor.setPosition(start_qt)
+        source_cursor.setPosition(end_qt, QTextCursor.MoveMode.KeepAnchor)
+        source_editor.setTextCursor(source_cursor)
+        del source_blocker
+
+        if self.btn_markup_view.isChecked():
+            preview = self.preview_left if side == "left" else self.preview_right
+            projection = self._markup_preview_projections.get(side)
+            if projection is None:
+                self._render_markup_side(side)
+                projection = self._markup_preview_projections.get(side)
+            if projection is None:
+                return False
+
+            rendered_text = preview.toPlainText()
+            rendered_start = projection.map_source_position(start)
+            if end > start:
+                rendered_end = projection.map_source_position(end - 1) + 1
+                rendered_end = max(rendered_start + 1, rendered_end)
+            else:
+                rendered_end = rendered_start
+            rendered_start = max(0, min(rendered_start, len(rendered_text)))
+            rendered_end = max(
+                rendered_start, min(rendered_end, len(rendered_text))
+            )
+            preview_blocker = QSignalBlocker(preview)
+            preview_cursor = preview.textCursor()
+            preview_cursor.setPosition(to_qt_pos(rendered_text, rendered_start))
+            preview_cursor.setPosition(
+                to_qt_pos(rendered_text, rendered_end),
+                QTextCursor.MoveMode.KeepAnchor,
+            )
+            preview.setTextCursor(preview_cursor)
+            del preview_blocker
+            self._ensure_editor_position_visible(
+                preview, to_qt_pos(rendered_text, rendered_start)
+            )
+            preview.setFocus()
+            self.on_markup_preview_cursor(side)
+            return True
+
+        source_editor.highlight_line_at_index(start_qt)
+        self._ensure_editor_position_visible(source_editor, start_qt)
+        source_editor.setFocus()
+        self.request_highlight_other(source_editor, start_qt)
+        self.check_auto_scroll_bbox(source_editor, start_qt)
+        return True
+
+    def on_markup_patch_click(self, side, rendered_qt_position, push_to_other):
         preview = self.preview_left if side == "left" else self.preview_right
         source_editor = self.edit_left if side == "left" else self.edit_right
         projection = self._markup_preview_projections.get(side)
         if projection is None:
             return
-        rendered_py = to_py_pos(
-            preview.toPlainText(), preview.textCursor().position()
+        rendered_position = to_py_pos(
+            preview.toPlainText(), rendered_qt_position
         )
-        source_py = projection.map_position(rendered_py)
-        source_qt = to_qt_pos(source_editor.toPlainText(), source_py)
-        source_editor.highlight_line_at_index(source_qt)
-        self.request_highlight_other(source_editor, source_qt)
-        self.check_auto_scroll_bbox(source_editor, source_qt)
+        source_position = projection.map_position(rendered_position)
+        opcode = source_editor.get_opcode_at_index(source_position)
+        if opcode is None and source_position > 0:
+            opcode = source_editor.get_opcode_at_index(source_position - 1)
+        if opcode is None:
+            self.statusBar().showMessage("点击位置没有可应用的差异", 3000)
+            return
+
+        target_editor = (
+            self.edit_right if side == "left" else self.edit_left
+        ) if push_to_other else source_editor
+        if target_editor.isReadOnly():
+            target_name = "对侧" if push_to_other else "当前侧"
+            self.statusBar().showMessage(f"{target_name}数据源为只读，无法应用差异", 4000)
+            return
+        if push_to_other:
+            source_editor._push_patch(opcode)
+        else:
+            source_editor._accept_patch(opcode)
+
+    def undo_markup_source(self, side):
+        source_editor = self.edit_left if side == "left" else self.edit_right
+        if source_editor.document().isUndoAvailable():
+            source_editor.undo()
+            preview = self.preview_left if side == "left" else self.preview_right
+            preview.setFocus()
+            self.statusBar().showMessage("已撤销 Markdown 编辑", 2500)
+        else:
+            self.statusBar().showMessage("没有可撤销的 Markdown 编辑", 2500)
+
+    def redo_markup_source(self, side):
+        source_editor = self.edit_left if side == "left" else self.edit_right
+        if source_editor.document().isRedoAvailable():
+            source_editor.redo()
+            preview = self.preview_left if side == "left" else self.preview_right
+            preview.setFocus()
+            self.statusBar().showMessage("已重做 Markdown 编辑", 2500)
+        else:
+            self.statusBar().showMessage("没有可重做的 Markdown 编辑", 2500)
 
     def _markup_regex_ranges(self, side, source_text):
         pattern = self.project_config.get(
@@ -2494,6 +2990,8 @@ class MainWindow(QMainWindow):
             self._is_program_scrolling = was_scrolling
 
     def _highlight_markup_previews(self, source_opcodes):
+        if not self.btn_markup_view.isChecked():
+            return
         for side, preview, projection in (
             ("left", self.preview_left, self._markup_preview_projections.get("left")),
             ("right", self.preview_right, self._markup_preview_projections.get("right")),
@@ -2523,15 +3021,32 @@ class MainWindow(QMainWindow):
                 diff_ranges.append((i1, i2) if side == "left" else (j1, j2))
             regex_ranges = self._markup_regex_ranges(side, source_text)
 
-            for rendered_index, source_index in enumerate(
-                projection.visible_to_source[:-1]
-            ):
-                diff_flags[rendered_index] = any(
-                    start <= source_index < end for start, end in diff_ranges
+            def mark_ranges(flags, ranges):
+                ranges = sorted(
+                    (start, end) for start, end in ranges if start < end
                 )
-                regex_flags[rendered_index] = any(
-                    start <= source_index < end for start, end in regex_ranges
-                )
+                range_index = 0
+                for rendered_index, source_index in enumerate(
+                    projection.visible_to_source[:-1]
+                ):
+                    while (
+                        range_index < len(ranges)
+                        and ranges[range_index][1] <= source_index
+                    ):
+                        range_index += 1
+                    if range_index >= len(ranges):
+                        break
+                    start, end = ranges[range_index]
+                    flags[rendered_index] = start <= source_index < end
+
+            mark_ranges(diff_flags, diff_ranges)
+            mark_ranges(regex_flags, regex_ranges)
+
+            qt_positions = [0]
+            qt_position = 0
+            for char in plain_text:
+                qt_position += 2 if ord(char) > 0xFFFF else 1
+                qt_positions.append(qt_position)
 
             selections = []
             run_start = 0
@@ -2547,9 +3062,9 @@ class MainWindow(QMainWindow):
                 ):
                     run_end += 1
                 cursor = QTextCursor(preview.document())
-                cursor.setPosition(to_qt_pos(plain_text, run_start))
+                cursor.setPosition(qt_positions[run_start])
                 cursor.setPosition(
-                    to_qt_pos(plain_text, run_end),
+                    qt_positions[run_end],
                     QTextCursor.MoveMode.KeepAnchor,
                 )
                 selection = QTextEdit.ExtraSelection()
@@ -2564,7 +3079,7 @@ class MainWindow(QMainWindow):
                     selection.format.setBackground(QColor("#dceeff"))
                 selections.append(selection)
                 run_start = run_end
-            preview.setExtraSelections(selections)
+            preview.set_markup_selections(selections)
             self._restore_editor_scroll(preview, vertical_ratio, horizontal_ratio)
             # QTextDocument may finish rich-text layout after setExtraSelections
             # returns. Restore again in the next event turn to avoid a late jump.
@@ -2589,6 +3104,9 @@ class MainWindow(QMainWindow):
         self.workspace_view_manager.register(WorkspaceViewSpec(
             "headword", "词头", self._activate_headword_view, self._deactivate_headword_view,
             shared_capabilities,
+        ))
+        self.workspace_view_manager.register(WorkspaceViewSpec(
+            "furigana", "Furigana 校对", self._activate_furigana_view, self._deactivate_furigana_view, shared_capabilities,
         ))
         editing_capabilities = frozenset((IMAGE_NAVIGATION, IMAGE_LOCATION, IMAGE_EDITING))
         self.workspace_view_manager.register(WorkspaceViewSpec(
@@ -2643,6 +3161,20 @@ class MainWindow(QMainWindow):
         self.save_current_page_data()
         return True
 
+    def _activate_furigana_view(self):
+        self.save_current_page_data()
+        if self.dirty_pages_left or any(self.dirty_pages_right.values()):
+            self.statusBar().showMessage("请先保存普通视图的未保存文本，再进入Furigana校对。", 6000)
+            return False
+        self.normal_controls_widget.setVisible(False)
+        self.text_splitter.setVisible(False)
+        if getattr(self, "furigana_view_widget", None) is None:
+            self.furigana_view_widget = FuriganaView(self)
+            self.right_text_layout.addWidget(self.furigana_view_widget, 1)
+        return self.furigana_view_widget.activate()
+    def _deactivate_furigana_view(self):
+        widget = getattr(self, "furigana_view_widget", None)
+        return widget.request_deactivate() if widget else True
     def _activate_revision_view(self):
         self.normal_controls_widget.setVisible(False)
         self.text_splitter.setVisible(False)
@@ -3152,24 +3684,102 @@ class MainWindow(QMainWindow):
                  # If we don't have last_loaded_source, we skip saving right to be safe?
                  pass 
 
+    def mark_user_scroll(self, source):
+        self._scroll_master = source
+
+    def on_user_scroll_action(self, source, target):
+        self.mark_user_scroll(source)
+        self.on_scroll(source, target)
+
     def on_scroll(self, source, target):
-        """Percentage-based scroll sync"""
+        """Synchronize visible editors by scrollbar proportion."""
         if self._is_program_scrolling: return
         # Don't sync scroll if we are actively syncing cursor (which handles its own visibility)
         if hasattr(self, '_is_syncing_cursor') and self._is_syncing_cursor: return
         if not source.isVisible() or not target.isVisible(): return
-        
+        if source is not self._scroll_master: return
+        source_bar = source.verticalScrollBar()
+        target_bar = target.verticalScrollBar()
         self._is_program_scrolling = True
         try:
-            s_bar = source.verticalScrollBar()
-            t_bar = target.verticalScrollBar()
-            if s_bar.maximum() <= 0 or t_bar.maximum() <= 0:
-                return
-            ratio = s_bar.value() / s_bar.maximum()
-            target_value = round(ratio * t_bar.maximum())
-            t_bar.setValue(target_value)
+            ratio = source_bar.value() / max(1, source_bar.maximum())
+            target_value = round(ratio * target_bar.maximum())
+            target_bar.setValue(target_value)
+            self._ensure_mapped_cursor_visible(source, target)
         finally:
             self._is_program_scrolling = False
+
+    @staticmethod
+    def _cursor_is_vertically_visible(editor, cursor):
+        rect = editor.cursorRect(cursor)
+        return rect.bottom() >= 0 and rect.top() <= editor.viewport().height()
+
+    def _ensure_editor_position_visible(self, editor, position):
+        if editor is None or not editor.isVisible() or position < 0:
+            return
+        position = min(int(position), editor.document().characterCount() - 1)
+        cursor = QTextCursor(editor.document())
+        cursor.setPosition(max(0, position))
+        if self._cursor_is_vertically_visible(editor, cursor):
+            return
+
+        old_cursor = editor.textCursor()
+        blocker = QSignalBlocker(editor)
+        was_scrolling = self._is_program_scrolling
+        self._is_program_scrolling = True
+        try:
+            editor.setTextCursor(cursor)
+            center_cursor = getattr(editor, "centerCursor", None)
+            if callable(center_cursor):
+                center_cursor()
+            else:
+                editor.ensureCursorVisible()
+            desired_scroll = editor.verticalScrollBar().value()
+            editor.setTextCursor(old_cursor)
+            editor.verticalScrollBar().setValue(desired_scroll)
+        finally:
+            self._is_program_scrolling = was_scrolling
+            del blocker
+
+    def _ensure_mapped_cursor_visible(self, source, target):
+        source_cursor = source.textCursor()
+        if not self._cursor_is_vertically_visible(source, source_cursor):
+            return
+
+        if isinstance(source, SharedDiffTextEdit) and isinstance(
+            target, SharedDiffTextEdit
+        ):
+            mapped_position = self.get_mapped_index(
+                source_cursor.position(), source is self.edit_left
+            )
+        elif isinstance(source, MarkupPreviewEdit) and isinstance(
+            target, MarkupPreviewEdit
+        ):
+            side = source.side
+            projection = self._markup_preview_projections.get(side)
+            if projection is None:
+                return
+            rendered_py = to_py_pos(
+                source.toPlainText(), source_cursor.position()
+            )
+            source_py = projection.map_position(rendered_py)
+            mapped_source = map_diff_index(
+                getattr(self, "current_diff_opcodes", ()) or (),
+                source_py,
+                source_is_left=side == "left",
+            )
+            target_side = "right" if side == "left" else "left"
+            target_rendered = self._source_to_rendered_position(
+                target_side, mapped_source
+            )
+            if target_rendered is None:
+                return
+            mapped_position = to_qt_pos(
+                target.toPlainText(), target_rendered
+            )
+        else:
+            return
+        self._ensure_editor_position_visible(target, mapped_position)
 
     def request_highlight_other(self, source_editor, idx):
         """根据当前光标位置，高亮另一侧对应位置"""
@@ -3181,19 +3791,7 @@ class MainWindow(QMainWindow):
         
         if mapped_idx >= 0:
             target_editor.highlight_line_at_index(mapped_idx)
-            
-            # Ensure Visible
-            cursor = target_editor.textCursor()
-            cursor.setPosition(mapped_idx)
-            
-            # Check if visual rect is in viewport
-            r = target_editor.cursorRect(cursor)
-            viewport_rect = target_editor.viewport().rect()
-            
-            if not viewport_rect.contains(r):
-                # Move actual cursor to center it
-                target_editor.setTextCursor(cursor)
-                target_editor.centerCursor()
+            self._ensure_editor_position_visible(target_editor, mapped_idx)
         else:
             # 如果没找到映射（比如超出范围），也清除对面
             target_editor.clear_highlight()
@@ -3268,8 +3866,8 @@ class MainWindow(QMainWindow):
                     sub_start = sub.get('start', 0)
                     sub_end = sub.get('end', sub_start)
                     if sub_start <= local_idx < sub_end:
-                        bbox = self.normalize_display_bbox(
-                            sub.get('bbox'),
+                        bbox = self.image_view.normalize_record_for_scene(
+                            sub,
                             sub.get('bbox_coordinate_type') or mapping.get('bbox_coordinate_type'),
                         )
                         if bbox:
@@ -3278,7 +3876,7 @@ class MainWindow(QMainWindow):
                 if matches:
                     # 最细框用于滚动定位，同时保留 word/line 等所属层级框。
                     return [(level, bbox) for _priority, level, bbox in sorted(matches, key=lambda item: item[0])]
-                block_bbox = self.normalize_display_bbox(mapping.get('bbox'), mapping.get('bbox_coordinate_type'))
+                block_bbox = self.image_view.normalize_record_for_scene(mapping)
                 return [('block', block_bbox)] if block_bbox else []
         return []
 
@@ -3564,6 +4162,9 @@ class MainWindow(QMainWindow):
         return True
 
     def save_current_side(self):
+        furi = getattr(self, "furigana_view_widget", None)
+        if furi is not None and furi.isVisible():
+            return furi.save()
         """Save the side represented by the currently focused editing surface."""
         manager = getattr(self, "workspace_view_manager", None)
         headword_view = getattr(self, "headword_view_widget", None)
@@ -4064,6 +4665,7 @@ class MainWindow(QMainWindow):
 
     def on_editor_focus(self):
         self.last_active_editor = self.sender()
+        self.update_markdown_edit_controls()
         
     def on_image_bbox_click(self, ocr_idx, local_offset=0):
         """Handle Ctrl+Click on Image BBox"""
@@ -4098,6 +4700,11 @@ class MainWindow(QMainWindow):
             min(int(local_offset or 0), data['end_index'] - data['start_index']),
         )
 
+        headword_view = getattr(self, "headword_view_widget", None)
+        if headword_view is not None and headword_view.isVisible():
+            headword_view.locate_ocr_position(start_py_idx)
+            return
+
         # 图片反向定位文本时也保留当前细粒度矩形框。
         entries = self.find_ocr_bbox_entries_for_index(start_py_idx)
         if entries:
@@ -4109,50 +4716,75 @@ class MainWindow(QMainWindow):
                 ensure_visible=False,
             )
         
-        # Determine target
-        target = self.last_active_editor
-        if not target: target = self.edit_left # Default
-        
-        target_pos = -1
-        
-        if target == self.edit_right and not self.is_text_source_selected():
-             # OCR Mode: Right IS OCR.
-             target_pos = to_qt_pos(self.edit_right.toPlainText(), start_py_idx)
+        active = getattr(self, "last_active_editor", None)
+        target_side = getattr(active, "side", None)
+        if active not in (
+            self.edit_left,
+            self.edit_right,
+            self.preview_left,
+            self.preview_right,
+        ) or target_side not in {"left", "right"}:
+            target_side = "left"
+
+        target_source_position = -1
+        if target_side == "right" and not self.is_text_source_selected():
+            # The right source is the OCR text itself.
+            target_source_position = start_py_idx
         else:
-             # Need Mapping: OCR -> Left
-             # opcodes: Left <-> OCR
-             opcodes = getattr(self, 'ocr_diff_opcodes', [])
-             if not opcodes: return
-             
-             # Locate Left Index corresponding to OCR Index `start_py_idx`
-             # OCR is "right" side in ocr_diff_opcodes (j1, j2)
-             left_py_idx = map_diff_index(
-                 opcodes, start_py_idx, source_is_left=False
-             )
-             
-             if left_py_idx != -1:
-                 if target == self.edit_left:
-                     text = self.edit_left.toPlainText()
-                     target_pos = to_qt_pos(text, left_py_idx)
-                 else:
-                     # Target is Right (Text B)
-                     # Map Left -> Right
-                     right_qt_pos = self.get_mapped_index(to_qt_pos(self.edit_left.toPlainText(), left_py_idx), True)
-                     target_pos = right_qt_pos
-        
-        if target_pos != -1:
-            self._is_navigating_from_image = True
-            try:
-                cursor = target.textCursor()
-                cursor.setPosition(target_pos)
-                target.setTextCursor(cursor)
-                target.ensureCursorVisible()
-                # 图片反向定位时两侧都显示醒目的行高亮，避免只靠细光标辨认。
-                target.highlight_line_at_index(target_pos)
-                self.request_highlight_other(target, target_pos)
-                target.setFocus() # Bring focus back to text
-            finally:
-                self._is_navigating_from_image = False
+            ocr_opcodes = getattr(self, "ocr_diff_opcodes", ()) or ()
+            if not ocr_opcodes:
+                return
+            left_source_position = map_diff_index(
+                ocr_opcodes, start_py_idx, source_is_left=False
+            )
+            if left_source_position < 0:
+                return
+            if target_side == "left":
+                target_source_position = left_source_position
+            else:
+                target_source_position = map_diff_index(
+                    getattr(self, "current_diff_opcodes", ()) or (),
+                    left_source_position,
+                    source_is_left=True,
+                )
+        if target_source_position < 0:
+            return
+
+        rendered = self.btn_markup_view.isChecked()
+        source_editor = self.edit_left if target_side == "left" else self.edit_right
+        target = (
+            self.preview_left if target_side == "left" else self.preview_right
+        ) if rendered else source_editor
+        if rendered:
+            rendered_position = self._source_to_rendered_position(
+                target_side, target_source_position
+            )
+            if rendered_position is None:
+                self.statusBar().showMessage("当前渲染内容无法映射该 OCR 位置", 4000)
+                return
+            target_position = to_qt_pos(target.toPlainText(), rendered_position)
+        else:
+            target_position = to_qt_pos(
+                source_editor.toPlainText(), target_source_position
+            )
+
+        self._is_navigating_from_image = True
+        try:
+            blocker = QSignalBlocker(target)
+            cursor = target.textCursor()
+            cursor.setPosition(target_position)
+            target.setTextCursor(cursor)
+            del blocker
+            target.ensureCursorVisible()
+            if rendered:
+                # Run once explicitly even when the cursor was already at this position.
+                self.on_markup_preview_cursor(target_side)
+            else:
+                target.highlight_line_at_index(target_position)
+                self.request_highlight_other(target, target_position)
+            target.setFocus()
+        finally:
+            self._is_navigating_from_image = False
 
     # ================= Find / Replace / Global Undo =================
 
@@ -4160,15 +4792,17 @@ class MainWindow(QMainWindow):
         self.load_current_page()
 
     def show_replace_execution_history(self):
-        self.show_find_replace()
-        self.find_replace_dialog.refresh_execution_history()
-        self.find_replace_dialog.tabs.setCurrentWidget(
-            self.find_replace_dialog.tab_history
-        )
+        if self.replace_execution_history_dialog is None:
+            self.replace_execution_history_dialog = ReplaceExecutionHistoryDialog(self)
+        self.replace_execution_history_dialog.refresh_execution_history()
+        self.replace_execution_history_dialog.show()
+        self.replace_execution_history_dialog.raise_()
+        self.replace_execution_history_dialog.activateWindow()
 
     def show_find_replace(self):
         if not self.find_replace_dialog:
             self.find_replace_dialog = FindReplaceDialog(self)
+        self.find_replace_dialog.update_global_undo_button()
             
         # Auto-focus correct scope
         if hasattr(self, 'last_active_editor') and self.last_active_editor == self.edit_left:
@@ -4233,6 +4867,8 @@ class MainWindow(QMainWindow):
             self.global_history_index -= overflow
         if self.global_history_dialog and self.global_history_dialog.isVisible():
             self.global_history_dialog.refresh()
+        if self.find_replace_dialog is not None:
+            self.find_replace_dialog.update_global_undo_button()
 
     def apply_global_snapshot(self, snapshot):
         import copy
@@ -4268,6 +4904,8 @@ class MainWindow(QMainWindow):
         self.save_current_page_data()
         self.apply_global_snapshot(self.global_undo_stack[index])
         self.global_history_index = index
+        if self.find_replace_dialog is not None:
+            self.find_replace_dialog.update_global_undo_button()
         self.statusBar().showMessage(
             f"已恢复：{self.global_undo_stack[index].get('desc', '全局状态')}", 5000
         )

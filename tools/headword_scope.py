@@ -87,7 +87,7 @@ class HeadwordScopeController:
             return ScopeSelection((), "no current page")
         anchor_keys = {str(key) for key in anchor_keys if key}
         selected = []
-        for item in result.items:
+        for index, item in enumerate(result.items):
             if item.page is None:
                 if item.key in anchor_keys or anchor_keys.intersection(item.aliases):
                     selected.append(item)
@@ -95,7 +95,12 @@ class HeadwordScopeController:
             if item.page == page:
                 selected.append(item)
                 continue
-            if pages and any(segment_page == page for segment_page, _start, _end in entry_body_segments(result.items, item, pages)):
+            if item.page > page:
+                continue
+            following = result.items[index + 1] if index + 1 < len(result.items) else None
+            if following is not None and following.page is not None and following.page < page:
+                continue
+            if pages and any(segment_page == page for segment_page, _start, _end in entry_body_segments(result.items, item, pages, index)):
                 selected.append(item)
         if selected:
             return ScopeSelection(tuple(selected))

@@ -1,23 +1,34 @@
+import bisect
 import difflib
 import html
 import re
 from dataclasses import dataclass, field
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QTextOption as QtGuiTextOption
-from PyQt6.QtWidgets import QTextEdit
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QKeySequence,
+    QTextCharFormat,
+    QTextCursor,
+    QTextFormat,
+    QTextOption as QtGuiTextOption,
+)
+from PyQt6.QtWidgets import QApplication, QTextEdit
 
 
 BLOCK_TAGS = {
     "address", "article", "aside", "blockquote", "br", "div", "dl", "dt",
     "dd", "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5",
     "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
-    "table", "tr", "ul",
+    "table", "td", "th", "tr", "ul",
 }
 VOID_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
     "meta", "param", "source", "track", "wbr",
 }
+
+_TABLE_STYLE = "border-collapse:collapse;border:1px solid #777"
+_TABLE_CELL_STYLE = "border:1px solid #777;padding:4px"
 
 
 @dataclass
@@ -56,10 +67,29 @@ class MarkupProjection:
         position = min(position, len(self.visible_text))
         return self.visible_to_source[position - 1] + 1
 
+    def map_source_position(self, position):
+        """Map a source index to the nearest rendered/visible text index."""
+        mapping = self.visible_to_source[:-1]
+        if not mapping:
+            return 0
+        position = max(0, int(position))
+        index = bisect.bisect_left(mapping, position)
+        if index <= 0:
+            return 0
+        if index >= len(mapping):
+            return len(mapping) - 1
+        before = mapping[index - 1]
+        after = mapping[index]
+        return index - 1 if position - before <= after - position else index
+
 
 class MarkupPreviewEdit(QTextEdit):
     focus_in_signal = pyqtSignal()
     zoom_signal = pyqtSignal(int)
+    patch_click_signal = pyqtSignal(int, bool)
+    undo_source_signal = pyqtSignal()
+    redo_source_signal = pyqtSignal()
+    user_scroll_signal = pyqtSignal()
 
     def __init__(self, side, parent=None):
         super().__init__(parent)
@@ -67,6 +97,8 @@ class MarkupPreviewEdit(QTextEdit):
         self.setAcceptRichText(False)
         self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         self.setWordWrapMode(QtGuiTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self._markup_selections = []
+        self._location_selection = None
 
     def focusInEvent(self, event):
         self.focus_in_signal.emit()
@@ -77,7 +109,98 @@ class MarkupPreviewEdit(QTextEdit):
             self.zoom_signal.emit(event.angleDelta().y())
             event.accept()
             return
+        self.user_scroll_signal.emit()
         super().wheelEvent(event)
+
+    def mouseMoveEvent(self, event):
+        modifiers = QApplication.keyboardModifiers()
+        actionable = modifiers & (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.AltModifier
+        )
+        self.viewport().setCursor(
+            Qt.CursorShape.PointingHandCursor
+            if actionable
+            else Qt.CursorShape.IBeamCursor
+        )
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        modifiers = event.modifiers()
+        if event.button() == Qt.MouseButton.LeftButton and modifiers & (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.AltModifier
+        ):
+            cursor = self.cursorForPosition(event.position().toPoint())
+            self.setTextCursor(cursor)
+            position = cursor.position()
+            push_to_other = bool(
+                modifiers & Qt.KeyboardModifier.AltModifier
+                and not modifiers & Qt.KeyboardModifier.ControlModifier
+            )
+            event.accept()
+            # Applying a patch rebuilds this document. Queue it so Qt finishes
+            # cursor/highlight/image-location handling for this mouse event first.
+            QTimer.singleShot(
+                0,
+                lambda position=position, push=push_to_other:
+                    self.patch_click_signal.emit(position, push),
+            )
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Undo):
+            self.undo_source_signal.emit()
+            event.accept()
+            return
+        if event.matches(QKeySequence.StandardKey.Redo):
+            self.redo_source_signal.emit()
+            event.accept()
+            return
+        if event.key() in {
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_PageUp,
+            Qt.Key.Key_PageDown,
+            Qt.Key.Key_Home,
+            Qt.Key.Key_End,
+        }:
+            self.user_scroll_signal.emit()
+        super().keyPressEvent(event)
+
+    def set_markup_selections(self, selections):
+        self._markup_selections = list(selections or ())
+        self._apply_extra_selections()
+
+    def highlight_line_at_index(self, index):
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(max(0, min(int(index), self.document().characterCount() - 1)))
+        selection = QTextEdit.ExtraSelection()
+        selection.cursor = cursor
+        selection.cursor.clearSelection()
+        selection.format = QTextCharFormat()
+        selection.format.setBackground(QColor("#fff3a3"))
+        selection.format.setProperty(
+            QTextFormat.Property.FullWidthSelection, True
+        )
+        self._location_selection = selection
+        self._apply_extra_selections()
+
+    def clear_location_highlight(self):
+        self._location_selection = None
+        self._apply_extra_selections()
+
+    def reset_extra_selections(self):
+        self._markup_selections = []
+        self._location_selection = None
+        self.setExtraSelections([])
+
+    def _apply_extra_selections(self):
+        selections = list(self._markup_selections)
+        if self._location_selection is not None:
+            selections.append(self._location_selection)
+        self.setExtraSelections(selections)
 
     def adjust_font_size(self, direction):
         font = self.document().defaultFont()
@@ -168,6 +291,65 @@ def _iter_html_tokens(source):
         position += 1
 
 
+def _style_html_tables(source):
+    def add_style(match):
+        tag = match.group(1)
+        attributes = match.group(2) or ""
+        wanted = _TABLE_STYLE if tag.lower() == "table" else _TABLE_CELL_STYLE
+        style_match = re.search(r"\bstyle\s*=\s*([\"'])(.*?)\1", attributes, re.I | re.S)
+        if style_match:
+            current = style_match.group(2).rstrip().rstrip(";")
+            replacement = f'style="{current};{wanted}"'
+            attributes = (
+                attributes[:style_match.start()]
+                + replacement
+                + attributes[style_match.end():]
+            )
+        else:
+            attributes += f' style="{wanted}"'
+        return f"<{tag}{attributes}>"
+
+    return re.sub(
+        r"<(table|th|td)\b([^>]*)>",
+        add_style,
+        source,
+        flags=re.IGNORECASE,
+    )
+
+
+def _normalize_html_image_blocks(source):
+    def clean_image(match):
+        attributes = match.group(1) or ""
+        attributes = re.sub(
+            r"\s+(?:width|height)\s*=\s*([\"'])\s*\d+(?:\.\d+)?%\s*\1",
+            "",
+            attributes,
+            flags=re.IGNORECASE,
+        )
+        attributes = re.sub(
+            r"\s+align\s*=\s*([\"'])(?:left|right)\1",
+            "",
+            attributes,
+            flags=re.IGNORECASE,
+        )
+        return f"<img{attributes}>"
+
+    normalized = re.sub(
+        r"<img\b([^>]*)>", clean_image, source, flags=re.IGNORECASE
+    )
+    normalized = re.sub(
+        r"<div\b[^>]*\btext-align\s*:\s*center[^>]*>\s*(<img\b[^>]*>)\s*</div\s*>",
+        r'<p align="center">\1</p><p></p>',
+        normalized,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return normalized
+
+
+def _prepare_rendered_html(source):
+    return _style_html_tables(_normalize_html_image_blocks(source))
+
+
 def _project_html(source):
     builder = _ProjectionBuilder(source)
     errors = []
@@ -232,14 +414,16 @@ def _project_html(source):
         tag = stack.pop()
         errors.append(MarkupError(f"标签 <{tag}> 未闭合", *_line_col(source, len(source))))
     visible, mapping = builder.finish()
-    return MarkupProjection("html", source, visible, mapping, source, errors)
+    return MarkupProjection(
+        "html", source, visible, mapping, _prepare_rendered_html(source), errors
+    )
 
 
 def _append_markdown_inline(builder, source, start, end):
     segment = source[start:end]
     hidden_markers = set()
     paired_patterns = (
-        re.compile(r"(\*\*|__|~~)(?=\S)(.+?)(?<=\S)\1"),
+        re.compile(r"(\*\*\*|___|\*\*|__|~~)(?=\S)(.+?)(?<=\S)\1"),
         re.compile(r"(?<!\w)(\*|_)(?=\S)(.+?)(?<=\S)\1(?!\w)"),
         re.compile(r"(`+)(.+?)\1"),
     )
@@ -358,6 +542,11 @@ def _render_inline(value):
     escaped = re.sub(r"!\[([^]]*)\]\(([^)]+)\)", protect_image, escaped)
     escaped = re.sub(r"\[([^]]+)\]\(([^)]+)\)", protect_link, escaped)
     escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    escaped = re.sub(
+        r"\*\*\*([^*]+)\*\*\*|___([^_]+)___",
+        lambda m: f"<strong><em>{m.group(1) or m.group(2)}</em></strong>",
+        escaped,
+    )
     escaped = re.sub(r"\*\*([^*]+)\*\*|__([^_]+)__", lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", escaped)
     escaped = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)|(?<!_)_([^_]+)_(?!_)", lambda m: f"<em>{m.group(1) or m.group(2)}</em>", escaped)
     escaped = re.sub(r"~~([^~]+)~~", r"<del>\1</del>", escaped)
@@ -402,6 +591,7 @@ def _render_table(lines, start_line, errors):
             if anchor >= 0:
                 grid[-1][anchor]["colspan"] += 1
                 grid[-1][column]["hidden"] = True
+                grid[-1][column]["colspan_anchor"] = anchor
 
     for row in range(1, len(grid)):
         for column, cell in enumerate(grid[row]):
@@ -412,18 +602,29 @@ def _render_table(lines, start_line, errors):
             if align_top and align_bottom:
                 errors.append(MarkupError("行合并标记不能同时包含 ^ 和 =", start_line + row + 1, 1))
             anchor_row = row - 1
-            while anchor_row >= 0 and (not grid[anchor_row][column]["text"].strip() or grid[anchor_row][column]["hidden"]):
+            anchor_column = column
+            while anchor_row >= 0:
+                candidate = grid[anchor_row][anchor_column]
+                if candidate["hidden"] and "colspan_anchor" in candidate:
+                    anchor_column = candidate["colspan_anchor"]
+                    candidate = grid[anchor_row][anchor_column]
+                if candidate["text"].strip() and not candidate["hidden"]:
+                    break
                 anchor_row -= 1
             if anchor_row < 0:
                 errors.append(MarkupError("行合并标记上方没有可合并单元格", start_line + row + 1, 1))
                 continue
-            anchor = grid[anchor_row][column]
+            anchor = grid[anchor_row][anchor_column]
             anchor["rowspan"] = row - anchor_row + 1
             anchor["valign"] = "top" if align_top else "bottom" if align_bottom else "middle"
             for hidden_row in range(anchor_row + 1, row + 1):
-                grid[hidden_row][column]["hidden"] = True
+                for hidden_column in range(
+                    anchor_column,
+                    min(len(grid[hidden_row]), anchor_column + anchor["colspan"]),
+                ):
+                    grid[hidden_row][hidden_column]["hidden"] = True
 
-    output = ["<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\">"]
+    output = [f'<table style="{_TABLE_STYLE}">']
     for row_index, row in enumerate(grid):
         output.append("<tr>")
         tag = "th" if row_index == 0 else "td"
@@ -436,6 +637,7 @@ def _render_table(lines, start_line, errors):
             if cell["rowspan"] > 1:
                 attrs.append(f'rowspan="{cell["rowspan"]}"')
             attrs.append(f'valign="{cell["valign"]}"')
+            attrs.append(f'style="{_TABLE_CELL_STYLE}"')
             output.append(f"<{tag} {' '.join(attrs)}>{_render_inline(cell['text'])}</{tag}>")
         output.append("</tr>")
     output.append("</table>")
@@ -479,6 +681,41 @@ def _project_markdown(source):
             html_parts.append(html.escape(content) + "\n")
             source_position += len(line)
             line_index += 1
+            continue
+
+        html_block = re.match(
+            r"^\s*<(address|article|aside|blockquote|div|dl|figure|footer|header|"
+            r"h[1-6]|main|nav|ol|p|pre|section|table|ul)\b",
+            content,
+            flags=re.IGNORECASE,
+        )
+        html_void = re.match(r"^\s*<(br|hr|img)\b[^>]*>", content, flags=re.IGNORECASE)
+        if html_block or html_void:
+            end_index = line_index + 1
+            if html_block:
+                tag = html_block.group(1).lower()
+                closing = re.compile(rf"</{re.escape(tag)}\s*>", re.IGNORECASE)
+                if not closing.search(content):
+                    while end_index < len(lines) and not closing.search(lines[end_index]):
+                        end_index += 1
+                    if end_index < len(lines):
+                        end_index += 1
+                    else:
+                        end_index = line_index + 1
+            raw_html = "".join(lines[line_index:end_index])
+            html_projection = _project_html(raw_html)
+            for visible_index, char in enumerate(html_projection.visible_text):
+                builder.append(
+                    char,
+                    source_position + html_projection.visible_to_source[visible_index],
+                )
+            for error in html_projection.errors:
+                errors.append(
+                    MarkupError(error.message, line_index + error.line, error.column)
+                )
+            html_parts.append(html_projection.rendered_html)
+            source_position += len(raw_html)
+            line_index = end_index
             continue
 
         if line_index + 1 < len(lines) and "|" in content and _is_table_separator(lines[line_index + 1].rstrip("\r\n")):
@@ -549,6 +786,54 @@ def build_markup_projection(source, mode="plain"):
     )
 
 
+def build_markup_display_projection(source, mode="plain", table_mode="preserve"):
+    """Build a source-mapped projection with optional table conversion for display."""
+    projection = build_markup_projection(source, mode)
+    if mode not in {"markdown", "html"} or table_mode == "preserve":
+        return projection
+    from tools.table_conversion import convert_html_tables
+
+    converted, count = convert_html_tables(source, table_mode)
+    if not count:
+        return projection
+    display_projection = build_markup_projection(converted, "markdown")
+    return MarkupProjection(
+        projection.mode,
+        projection.source,
+        projection.visible_text,
+        projection.visible_to_source,
+        display_projection.rendered_html,
+        list(projection.errors) + list(display_projection.errors),
+    )
+
+
+def collapse_projection_whitespace(projection):
+    """Collapse formatting whitespace while retaining source position mapping."""
+    chars = []
+    mapping = []
+    pending_space = None
+    for index, char in enumerate(projection.visible_text):
+        source_position = projection.visible_to_source[index]
+        if char.isspace():
+            if chars and pending_space is None:
+                pending_space = source_position
+            continue
+        if pending_space is not None:
+            chars.append(" ")
+            mapping.append(pending_space)
+            pending_space = None
+        chars.append(char)
+        mapping.append(source_position)
+    return MarkupProjection(
+        projection.mode,
+        projection.source,
+        "".join(chars),
+        mapping + [len(projection.source)],
+        projection.rendered_html,
+        list(projection.errors),
+    )
+
+
 def map_projection_opcodes(opcodes, projection_left, projection_right):
     return [
         (
@@ -570,9 +855,16 @@ def projection_for_rendered_text(projection, rendered_plain_text):
     opcodes = matcher.get_opcodes()
     mapping = []
     last_visible = 0
+    opcode_index = 0
     for rendered_position in range(len(rendered_plain_text)):
         visible_position = None
-        for tag, i1, i2, j1, j2 in opcodes:
+        while (
+            opcode_index < len(opcodes)
+            and rendered_position >= opcodes[opcode_index][4]
+        ):
+            opcode_index += 1
+        if opcode_index < len(opcodes):
+            tag, i1, i2, j1, j2 = opcodes[opcode_index]
             if j1 <= rendered_position < j2:
                 if tag == "equal":
                     visible_position = i1 + (rendered_position - j1)
@@ -583,7 +875,6 @@ def projection_for_rendered_text(projection, rendered_plain_text):
                     )
                 else:
                     visible_position = i1
-                break
         if visible_position is None:
             visible_position = last_visible
         last_visible = visible_position
@@ -628,30 +919,3 @@ def apply_visible_text_edit(source, projection, new_visible_text):
     if source_cursor < len(source):
         output.append(source[source_cursor:])
     return "".join(output)
-
-
-def collapse_projection_whitespace(projection):
-    """Collapse formatting whitespace while retaining source position mapping."""
-    chars = []
-    mapping = []
-    pending_space = None
-    for index, char in enumerate(projection.visible_text):
-        source_position = projection.visible_to_source[index]
-        if char.isspace():
-            if chars and pending_space is None:
-                pending_space = source_position
-            continue
-        if pending_space is not None:
-            chars.append(" ")
-            mapping.append(pending_space)
-            pending_space = None
-        chars.append(char)
-        mapping.append(source_position)
-    return MarkupProjection(
-        projection.mode,
-        projection.source,
-        "".join(chars),
-        mapping + [len(projection.source)],
-        projection.rendered_html,
-        list(projection.errors),
-    )
