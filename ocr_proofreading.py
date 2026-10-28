@@ -27,7 +27,7 @@ from tools.comparison_sources import ComparisonSourceRegistry
 from tools.furigana import generate_furigana_string, HAS_FURIGANA, HAS_KAKASI
 from tools.project_manager_ui import ProjectManagerDialog
 from tools.export_manager import ExportManager
-from tools.similarity_tools import SimilarityDialog, calculate_page_similarities, text_similarity
+from tools.similarity_tools import SimilarityDialog, calculate_page_similarities
 from tools.headword_view import HeadwordCompareView
 from tools.headword_rules import resolve_ocr_profile, resolve_side_profile
 from tools.structured_projection_controller import StructuredProjectionController
@@ -537,7 +537,7 @@ class ImageCanvas(QGraphicsView):
 # OCRWorker moved to ocr.ocr_worker
 
 class DiffWorker(QThread):
-    result_ready = pyqtSignal(list, list, list, list)
+    result_ready = pyqtSignal(list, list, list, list, float)
 
     def __init__(
         self, text_l, text_r, ocr_text_full, need_ocr_map,
@@ -570,6 +570,7 @@ class DiffWorker(QThread):
             list(ocr_opcodes),
             list(result.visible_opcodes),
             list(result.errors),
+            float(result.ratio),
         )
 # ==========================================
 # 4. Smart Image Export Helpers
@@ -2181,7 +2182,7 @@ class MainWindow(QMainWindow):
             self._show_similarity_after_load = not getattr(self, "_suppress_next_load_similarity_status", False)
             self._suppress_next_load_similarity_status = False
             self.refresh_markup_views()
-            self.deferred_run_diff()
+            self.run_diff_async()
             
             # Record last loaded source
             self.last_loaded_source = "OCR Results" if is_ocr_mode else "Text File B"
@@ -2826,9 +2827,10 @@ class MainWindow(QMainWindow):
         if not self.ocr_text_full: 
             self.ocr_diff_opcodes = []
             return
-            
-        matcher = difflib.SequenceMatcher(None, left_text, self.ocr_text_full, autojunk=False)
-        self.ocr_diff_opcodes = matcher.get_opcodes()
+
+        self.ocr_diff_opcodes = DEFAULT_DIFF_ENGINE.compare_for_ocr(
+            left_text, self.ocr_text_full
+        )
 
     def init_diff_timer(self):
         self.diff_timer = QTimer(self)
@@ -2862,6 +2864,9 @@ class MainWindow(QMainWindow):
             mode_left=self.markup_mode("left"),
             mode_right=self.markup_mode("right"),
         )
+        self.diff_worker.source_text_left = text_l
+        self.diff_worker.source_text_right = text_r
+        self._rerun_diff_after_worker = False
         self.diff_worker.result_ready.connect(self.on_diff_finished)
         self.diff_worker.finished.connect(self.on_diff_thread_finished)
         self.diff_worker.start()
@@ -2869,10 +2874,27 @@ class MainWindow(QMainWindow):
     def on_diff_thread_finished(self):
         self._is_updating_diff = False
         self.diff_worker = None
+        if getattr(self, "_rerun_diff_after_worker", False):
+            self._rerun_diff_after_worker = False
+            QTimer.singleShot(0, self.run_diff_async)
 
-    def on_diff_finished(self, opcodes, ocr_opcodes, visible_opcodes, markup_errors):
+    def on_diff_finished(
+        self, opcodes, ocr_opcodes, visible_opcodes, markup_errors, similarity
+    ):
         text_l = self.edit_left.toPlainText()
         text_r = self.edit_right.toPlainText()
+        worker = getattr(self, "diff_worker", None)
+        if (
+            worker is None
+            or text_l != getattr(worker, "source_text_left", text_l)
+            or text_r != getattr(worker, "source_text_right", text_r)
+            or self.chk_ignore_markup.isChecked() != getattr(worker, "ignore_markup", False)
+            or self.markup_mode("left") != getattr(worker, "mode_left", "plain")
+            or self.markup_mode("right") != getattr(worker, "mode_right", "plain")
+        ):
+            self._rerun_diff_after_worker = True
+            return
+        self.current_diff_opcodes = tuple(opcodes or ())
         
         # Set Data
         self.edit_left.set_diff_data(opcodes, text_r)
@@ -2881,13 +2903,15 @@ class MainWindow(QMainWindow):
         # Highlight
         left_blocker = QSignalBlocker(self.edit_left)
         right_blocker = QSignalBlocker(self.edit_right)
-        self.highlighter_left.set_diff_data(opcodes, is_left=True)
-        self.highlighter_right.set_diff_data(opcodes, is_left=False)
-        self.highlighter_left.set_regex(
+        self.highlighter_left.set_diff_and_regex(
+            opcodes,
+            True,
             self.project_config.get("regex_left"),
             self.project_config.get("regex_group_left", 0),
         )
-        self.highlighter_right.set_regex(
+        self.highlighter_right.set_diff_and_regex(
+            opcodes,
+            False,
             self.project_config.get("regex_right"),
             self.project_config.get("regex_group_right", 0),
         )
@@ -2910,8 +2934,9 @@ class MainWindow(QMainWindow):
         if getattr(self, "_show_similarity_after_load", False):
             self._show_similarity_after_load = False
             page = self.current_loaded_page if self.current_loaded_page is not None else self.spin_page.text()
-            ratio = text_similarity(text_l, text_r)
-            self.statusBar().showMessage(f"Page {page} Similarity: {ratio * 100:.2f}%")
+            self.statusBar().showMessage(
+                f"Page {page} Similarity: {similarity * 100:.2f}%"
+            )
 
     # ================= 交互 =================
 

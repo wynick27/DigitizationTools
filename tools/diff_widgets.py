@@ -38,13 +38,14 @@ class SharedDiffHighlighter(QSyntaxHighlighter):
 
     def set_diff_data(self, opcodes, is_left):
         text = self.document().toPlainText()
+        positions = qt_position_map(text)
         ranges = []
         for tag, i1, i2, j1, j2 in opcodes or ():
             if tag == "equal":
                 continue
             start, end = (i1, i2) if is_left else (j1, j2)
             if start < end:
-                ranges.append((to_qt_pos(text, start), to_qt_pos(text, end)))
+                ranges.append((positions[start], positions[end]))
         self.diff_ranges = sorted(ranges)
         self.diff_starts = [start for start, _end in self.diff_ranges]
         self.rehighlight()
@@ -57,21 +58,46 @@ class SharedDiffHighlighter(QSyntaxHighlighter):
         self.regex_group = group
         self.rehighlight()
 
+    def set_diff_and_regex(self, opcodes, is_left, pattern, group=0):
+        text = self.document().toPlainText()
+        positions = qt_position_map(text)
+        ranges = []
+        for tag, i1, i2, j1, j2 in opcodes or ():
+            if tag == "equal":
+                continue
+            start, end = (i1, i2) if is_left else (j1, j2)
+            if start < end:
+                ranges.append((positions[start], positions[end]))
+        self.diff_ranges = sorted(ranges)
+        self.diff_starts = [start for start, _end in self.diff_ranges]
+        try:
+            self.regex_pattern = re.compile(pattern) if pattern else None
+        except re.error:
+            self.regex_pattern = None
+        self.regex_group = group
+        self.rehighlight()
+
     def highlightBlock(self, text):
         if not text:
             return
+        qt_positions = qt_position_map(text)
         block_start = self.currentBlock().position()
-        block_end = block_start + len(text)
-        diff = [False] * len(text)
-        regex = [False] * len(text)
+        block_end = block_start + qt_positions[-1]
+        events = {}
+
+        def add_interval(start, end, kind):
+            if start >= end:
+                return
+            events.setdefault(start, [0, 0])[kind] += 1
+            events.setdefault(end, [0, 0])[kind] -= 1
+
         if self.diff_ranges:
             end_index = bisect.bisect_right(self.diff_starts, block_end)
             start_index = max(0, bisect.bisect_right(self.diff_starts, block_start) - 1)
             for start, end in self.diff_ranges[start_index:end_index]:
                 left = max(start, block_start) - block_start
                 right = min(end, block_end) - block_start
-                if left < right:
-                    diff[left:right] = [True] * (right - left)
+                add_interval(left, right, 0)
         if self.regex_pattern:
             for index, match in enumerate(self.regex_pattern.finditer(text)):
                 if index >= 100:
@@ -81,16 +107,24 @@ class SharedDiffHighlighter(QSyntaxHighlighter):
                 except (IndexError, KeyError):
                     start, end = match.span(0)
                 if start < end:
-                    regex[start:end] = [True] * (end - start)
-        start = 0
-        state = (diff[0], regex[0])
-        for index in range(1, len(text) + 1):
-            next_state = (diff[index], regex[index]) if index < len(text) else None
-            if next_state != state:
-                if state[0] or state[1]:
-                    fmt = self.both_format if all(state) else self.diff_format if state[0] else self.regex_format
-                    self.setFormat(start, index - start, fmt)
-                start, state = index, next_state
+                    add_interval(qt_positions[start], qt_positions[end], 1)
+
+        active_diff = 0
+        active_regex = 0
+        previous = 0
+        for position in sorted(events):
+            if position > previous and (active_diff or active_regex):
+                if active_diff and active_regex:
+                    fmt = self.both_format
+                elif active_diff:
+                    fmt = self.diff_format
+                else:
+                    fmt = self.regex_format
+                self.setFormat(previous, position - previous, fmt)
+            diff_delta, regex_delta = events[position]
+            active_diff += diff_delta
+            active_regex += regex_delta
+            previous = position
 
 
 class _LineNumberArea(QWidget):
@@ -327,3 +361,12 @@ class DiffEditorPair(QWidget):
     def _zoom(self, delta):
         for editor in (self.left, self.right):
             editor.zoomIn(1) if delta > 0 else editor.zoomOut(1)
+
+def qt_position_map(text):
+    """Return Python-index to UTF-16 position mapping in one pass."""
+    positions = [0]
+    qt_position = 0
+    for char in str(text or ""):
+        qt_position += 2 if ord(char) > 0xFFFF else 1
+        positions.append(qt_position)
+    return positions
