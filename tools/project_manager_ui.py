@@ -3,7 +3,7 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWid
                              QDialogButtonBox, QFormLayout, QLineEdit, QKeySequenceEdit,
                              QListWidget, QListWidgetItem, QPushButton, QSpinBox, QLabel, QFileDialog,
                              QInputDialog, QMessageBox, QComboBox, QTextEdit, QStackedWidget,
-                             QCheckBox, QDoubleSpinBox)
+                             QCheckBox, QDoubleSpinBox, QScrollArea)
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QKeySequence
 from ocr.ocr_engines import (
@@ -12,6 +12,7 @@ from ocr.ocr_engines import (
 )
 from ocr.ocr_worker import refresh_remote_engine_label
 from lang.i18n import text_from_config
+from tools.paddle_options_ui import PaddleOptionsWidget
 
 class ProjectManagerDialog(QDialog):
     settings_changed = pyqtSignal()
@@ -180,6 +181,13 @@ class ProjectManagerDialog(QDialog):
         paddle_layout.addRow(self._text("orientation"), self.chk_paddle_orientation)
         paddle_layout.addRow(self._text("unwarp"), self.chk_paddle_unwarp)
         paddle_layout.addRow(self._text("chart_recognition"), self.chk_paddle_chart)
+        self.paddle_options = PaddleOptionsWidget(paddle, g.get("ui_lang", "zh"))
+        options_scroll = QScrollArea()
+        options_scroll.setWidgetResizable(True)
+        options_scroll.setWidget(self.paddle_options)
+        options_scroll.setMinimumHeight(200)
+        paddle_layout.addRow("PaddleOCR-VL-1.8", options_scroll)
+        self.paddle_options.changed.connect(self.save_global)
 
         textin_page, textin_layout = self._add_ocr_page("TextIn")
         textin = engines.setdefault("textin", {})
@@ -396,6 +404,10 @@ class ProjectManagerDialog(QDialog):
         self.save_global()
         
     def save_global(self):
+        try:
+            paddle_options = self.paddle_options.values() if hasattr(self, "paddle_options") else {}
+        except ValueError:
+            return
         g = self.config_manager.get_global()
         if hasattr(self, "input_api_token"):
             g["ocr_api_token"] = self.input_api_token.text()
@@ -420,6 +432,7 @@ class ProjectManagerDialog(QDialog):
                 "useDocOrientationClassify": self.chk_paddle_orientation.isChecked(),
                 "useDocUnwarping": self.chk_paddle_unwarp.isChecked(),
                 "useChartRecognition": self.chk_paddle_chart.isChecked(),
+                **paddle_options,
             })
             engines.setdefault("textin", {}).update({
                 "app_id": self.input_textin_app_id.text(),

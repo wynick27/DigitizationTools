@@ -93,7 +93,7 @@ def map_diff_index(opcodes, index, source_is_left=True):
 
 DEFAULT_GLOBAL_CONFIG = {
     "ocr_api_token": "",
-    "ocr_api_model": "PaddleOCR-VL-1.6",
+    "ocr_api_model": "PaddleOCR-VL-1.8",
     "ocr_retry_count": 3,
     "ocr_concurrent_tasks": 2,
     "ocr_engine": "paddleocr",
@@ -1182,7 +1182,7 @@ class MainWindow(QMainWindow):
         self.exporter = ExportManager(self)
         
         # Sync engine label with saved model name
-        refresh_remote_engine_label(self.global_config.get("ocr_api_model", "PaddleOCR-VL-1.6"))
+        refresh_remote_engine_label(self.global_config.get("ocr_api_model", "PaddleOCR-VL-1.8"))
         
         self.last_active_editor = None
         self._is_navigating_from_image = False
@@ -3920,7 +3920,11 @@ class MainWindow(QMainWindow):
         self.combo_ocr_model.clear()
 
         if engine == PADDLE_ENGINE_ID:
-            saved = self.global_config.get("ocr_api_model", V2_MODELS[0])
+            from ocr.paddle_options import resolve_model
+            saved = resolve_model(self.global_config.get("ocr_api_model"))
+            if saved != self.global_config.get("ocr_api_model"):
+                self.global_config["ocr_api_model"] = saved
+                self.config_manager.save()
             for model in V2_MODELS:
                 self.combo_ocr_model.addItem(model, model)
                 self.combo_ocr_model.setItemData(self.combo_ocr_model.count() - 1, model, Qt.ItemDataRole.ToolTipRole)
