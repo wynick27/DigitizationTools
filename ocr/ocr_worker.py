@@ -18,15 +18,16 @@ from tools.image_review.service import OverrideStore
 from tools.image_review.sources import (
     ImageAuditSource, default_override_path, dictionary_item_id,
 )
+from ocr.paddle_options import DEFAULT_MODEL, resolve_model, build_optional_payload
 
 # v2 API constants
 _V2_JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
-_V2_DEFAULT_MODEL = "PaddleOCR-VL-1.6"
+_V2_DEFAULT_MODEL = DEFAULT_MODEL
 
 # All supported remote models
 V2_MODELS = [
+    "PaddleOCR-VL-1.8",
     "PaddleOCR-VL-1.6",
-    "PaddleOCR-VL-1.5",
     "PP-OCRv5",
     "PP-StructureV3",
 ]
@@ -129,7 +130,8 @@ class OCRWorker(QThread):
         self.mode = mode  # 'single' or 'batch'
         self.page_list = page_list  # list of page numbers (int)
         self.project_config = project_config
-        self.global_config = global_config
+        self.global_config = dict(global_config)
+        self.global_config["ocr_api_model"] = resolve_model(global_config.get("ocr_api_model"))
         self.engine = canonical_engine_id(engine)
         self.pdf_path = project_config.get('pdf_path')
         self._is_running = True
@@ -412,15 +414,9 @@ class OCRWorker(QThread):
     def _run_v2_remote(self, img_bytes: bytes, token: str, model: str, page_num) -> dict:
         """Submit image to PaddleOCR v2 async job API and wait for result."""
         headers = {"Authorization": f"bearer {token}"}
-        optional_payload = {
-            "useDocOrientationClassify": False,
-            "useDocUnwarping": False,
-            "useChartRecognition": False,
-        }
+        model = resolve_model(model)
         paddle_config = self.global_config.get("ocr_engines", {}).get(PADDLE_ENGINE_ID, {})
-        for key in ["useDocOrientationClassify", "useDocUnwarping", "useChartRecognition"]:
-            if key in paddle_config:
-                optional_payload[key] = bool(paddle_config[key])
+        optional_payload = build_optional_payload(paddle_config, model)
         data = {
             "model": model,
             "optionalPayload": json.dumps(optional_payload),
