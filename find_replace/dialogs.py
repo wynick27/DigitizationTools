@@ -20,9 +20,33 @@ from PyQt6.QtGui import (
     QTextCursor, QKeySequence, QShortcut
 )
 
-from .models import ReviewTableModel, HtmlDelegate, to_qt_pos
+from .models import ReviewTableModel, HtmlDelegate, to_py_pos, to_qt_pos
 from .workers import ReviewDiffWorker
 from .templates import TemplateManager, TemplateEditorDialog
+
+def _replace_editor_matches(editor, source_text, matches, replacement_for_match):
+    """Map the original spans once, then edit backwards to keep offsets stable."""
+    positions = [0]
+    for char in source_text:
+        positions.append(positions[-1] + (2 if ord(char) > 0xFFFF else 1))
+    cursor = editor.textCursor()
+    cursor.beginEditBlock()
+    count = 0
+    try:
+        for match in reversed(matches):
+            try:
+                replacement = replacement_for_match(match)
+            except Exception:
+                continue
+            start, end = match.span()
+            cursor.setPosition(positions[start])
+            cursor.setPosition(positions[end], QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(replacement)
+            count += 1
+    finally:
+        cursor.endEditBlock()
+    return count
+
 
 class ReviewDialog(QDialog):
     def __init__(self, parent=None, replacements=None):
@@ -548,26 +572,26 @@ class FindReplaceDialog(QDialog):
         self.save_search_history()
         regex = self._compile_regex_from_ui()
         if not regex: return
-        
+
         editor = self.get_target_editor()
         cursor = editor.textCursor()
-        
+
         # Search from current position
         text = editor.toPlainText()
-        pos = cursor.position()
-        
+        pos = to_py_pos(text, cursor.selectionEnd())
+
         match = regex.search(text, pos)
-        
+
         if not match:
             # Wrap around?
             match = regex.search(text, 0)
-            
+
         if match:
             start, end = match.span()
-            cursor.setPosition(start)
-            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            cursor.setPosition(to_qt_pos(text, start))
+            cursor.setPosition(to_qt_pos(text, end), QTextCursor.MoveMode.KeepAnchor)
             editor.setTextCursor(cursor)
-            editor.ensureCursorVisible()
+            editor.centerCursor()
             self.status_label.setText(f"Found match at {start}-{end}")
         else:
             self.status_label.setText("No match found.")
@@ -577,30 +601,25 @@ class FindReplaceDialog(QDialog):
         # Get current selection
         editor = self.get_target_editor()
         cursor = editor.textCursor()
-        
+
         if not cursor.hasSelection():
             self.on_find_next()
             return
 
         # Check if selection matches regex
         text = editor.toPlainText()
-        sel_start = cursor.selectionStart()
-        sel_end = cursor.selectionEnd()
-        sel_text = cursor.selectedText()
-        
+        sel_start = to_py_pos(text, cursor.selectionStart())
+        sel_end = to_py_pos(text, cursor.selectionEnd())
+
         regex = self._compile_regex_from_ui()
         if not regex: return
-        
-        # Verify if current selection is a match
-        # match = regex.fullmatch(sel_text) # Might fail if regex expects context
-        # Better: search at position
-        match = regex.search(text, sel_start)
-        
-        if match and match.start() == sel_start and match.end() == sel_end:
+
+        match = regex.match(text, sel_start)
+        if match and match.end() == sel_end:
             # It is a match, replace it
             repl_text = self.cb_replace.currentText()
             new_text = ""
-            
+
             # Resolve replacement
             repl_mode = self.combo_repl_mode.currentText()
             try:
@@ -624,8 +643,8 @@ class FindReplaceDialog(QDialog):
 
             cursor.insertText(new_text)
             self.status_label.setText("Replaced.")
-            
-            # Find next?
+
+            self.record_replace_execution(1, "selection")
             self.on_find_next()
         else:
             # Selection is not a match, just find next
@@ -1211,19 +1230,7 @@ class FindReplaceDialog(QDialog):
                 self.status_label.setText("No matches found.")
                 return
             
-            cursor = editor.textCursor()
-            cursor.beginEditBlock()
-            # Reverse apply
-            for m in reversed(matches):
-                start, end = m.span()
-                try:
-                    new_s = repl_func(m)
-                    cursor.setPosition(start)
-                    cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-                    cursor.insertText(new_s)
-                    count += 1
-                except: pass
-            cursor.endEditBlock()
+            count += _replace_editor_matches(editor, text, matches, repl_func)
             
         else:
             # Global: keep the current page in the QTextDocument so Ctrl+Z's
@@ -1253,19 +1260,7 @@ class FindReplaceDialog(QDialog):
                 text = editor.toPlainText()
                 matches = list(regex.finditer(text))
                 if matches:
-                    cursor = editor.textCursor()
-                    cursor.beginEditBlock()
-                    for match in reversed(matches):
-                        try:
-                            replacement = repl_func(match)
-                            start, end = match.span()
-                            cursor.setPosition(start)
-                            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-                            cursor.insertText(replacement)
-                            count += 1
-                        except Exception:
-                            pass
-                    cursor.endEditBlock()
+                    count += _replace_editor_matches(editor, text, matches, repl_func)
                     target_dict[current_page] = editor.toPlainText()
                     self.mainwindow.mark_page_dirty(current_page, target_is_left)
 
@@ -1805,129 +1800,4 @@ class FindReplaceDialog(QDialog):
         # or we use Python re for robustness (especially for complex replaces).
         # QPlainTextEdit.find uses QTextDocument.FindFlags.
         return flags
-
-    def on_find_next(self):
-        self.save_search_history()
-        editor = self.get_target_editor()
-        
-        # Use centralized regex compilation to handle Translate/Empty logic
-        regex = self._compile_regex_from_ui()
-        if not regex: return
-        
-        pattern = regex.pattern
-            
-        # Search
-        found = False
-        
-        # Try finding using Python Regex manually (since Qt regex is different, and we need full compat)
-        # Especially for Translate mode which uses [chars] pattern
-        
-        text = editor.toPlainText()
-        cursor = editor.textCursor()
-        start_pos = cursor.position()
-             
-        try:
-             # Search from current position
-             match = regex.search(text, start_pos)
-             
-             # If exact match at current position (length > 0) and we want 'Next', we might need to advance?
-             # But regex.search searches *forward*. If it matches at start_pos, it means current cursor is start of match.
-             # If we want *next* occurrence, we should start from start_pos + 1?
-             # Standard "Find Next" behavior: if we have selection, move past it?
-             if cursor.hasSelection():
-                  # If the selection *is* the match, we advance
-                  sel_txt = cursor.selectedText()
-                  # This is tricky. Let's just search from cursor.position() (end of selection usually).
-                  # If cursor is at start of selection (reverse selection), position() is start.
-                  # Logic: start search from max(cursor.position(), cursor.anchor())?
-                  # QPlainTextEdit cursor position is usually the "moving" end.
-                  # Let's search from max(cursor.selectionStart(), cursor.selectionEnd()) if selection exists?
-                  # Actually let's just search from cursor.position().
-                  pass
-                  
-             # However, if we just found a match, the cursor is at end of match (usually).
-             # If we search from there, we find the next one.
-             
-             # Problem: If user clicks inside text, cursor is there.
-             match = regex.search(text, start_pos)
-             
-             if not match:
-                 # Wrap around
-                 match = regex.search(text, 0)
-             
-             if match:
-                 # Select it
-                 new_cursor = editor.textCursor()
-                 new_cursor.setPosition(match.start())
-                 # Keep anchor? No, set selection.
-                 new_cursor.setPosition(match.end(), QTextCursor.MoveMode.KeepAnchor)
-                 editor.setTextCursor(new_cursor)
-                 found = True
-                 editor.centerCursor()
-        except Exception as e:
-             self.status_label.setText(f"Regex Error: {e}")
-             return
-                 
-        if found:
-            self.status_label.setText("Found.")
-        else:
-            self.status_label.setText("Not found.")
-
-    def on_replace(self):
-        self.save_search_history()
-        editor = self.get_target_editor()
-        cursor = editor.textCursor()
-        if not cursor.hasSelection():
-            self.on_find_next()
-            return
-            
-        # Verify selection matches find?
-        # Actually standard Replace just replaces selection if it matches, or finds next.
-        # Simplification: Just replace selection if user clicks replace
-        # But we need to calculate replacement string.
-        
-        repl_text = self.cb_replace.currentText()
-        
-        selected_text = cursor.selectedText()
-        new_text = repl_text
-        
-        # If Regex Mode or Python Mode, we need to re-evaluate based on the selection
-        if self.chk_regex.isChecked():
-            # If Regex Group mode ($1)
-            # We need to match the selection again to get groups
-            try:
-                pattern = self.cb_find.currentText()
-                flags = 0
-                if not self.chk_case.isChecked(): flags |= re.IGNORECASE
-                match = re.fullmatch(pattern, selected_text, flags)
-                
-                if match:
-                    repl_mode = self.combo_repl_mode.currentText()
-                    if "Python Lambda" in repl_mode:
-                        # Dangerous!
-                        try:
-                            # Context: match
-                            func = eval(f"lambda match: {repl_text}")
-                            new_text = str(func(match))
-                        except Exception as e:
-                            self.status_label.setText(f"Python Error: {str(e)}")
-                            return
-                    elif "Regex Group" in repl_mode:
-                        # Use re.sub logic
-                        new_text = match.expand(repl_text)
-            except Exception as e:
-                self.status_label.setText(f"Replace Error: {e}")
-                return
-
-        # Normal/Extended Replace
-        if not self.chk_regex.isChecked() and self.chk_extended.isChecked():
-             new_text = new_text.replace('\\n', '\n').replace('\\t', '\t')
-
-        cursor.insertText(new_text)
-        self.status_label.setText("Replaced.")
-        self.record_replace_execution(1, "selection")
-        
-        # Find next
-        self.on_find_next()
-
 
